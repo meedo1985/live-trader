@@ -27,6 +27,7 @@ Usage: python trader.py            (one hourly step; run it from a timer)
        python trader.py status     (print balances, open orders, signal)
        python trader.py resume     (allow new trades again after a stop)
        python trader.py clear ID   (after checking Binance: forget order ID)
+       python trader.py testnet-flatten  (testnet only: sell the pre-filled BTC)
 """
 
 from __future__ import annotations
@@ -560,6 +561,23 @@ def telegram(token: str, chat: str) -> Any:
     return send
 
 
+def testnet_flatten(ex: Binance, mode: str) -> int:
+    """Testnet only: sell the BTC the testnet account is pre-filled with, so the
+    test starts like the real account (USDT only). Refused in live mode."""
+    if mode != "testnet":
+        print("refused: testnet-flatten works only with MODE=testnet")
+        return 2
+    f = ex.filters()
+    qty = floor_to(ex.balances().get(f"{BASE}_free", Decimal(0)), f["LOT_SIZE"]["stepSize"])
+    if qty <= 0:
+        print("nothing to sell")
+        return 0
+    o = ex.market_sell(qty, f"{SELL_ID}flatten-{uuid.uuid4().hex[:12]}")
+    print(json.dumps({"sold": o.get("executedQty"), "status": o.get("status"),
+                      "usdt": o.get("cummulativeQuoteQty")}))  # fmt: skip
+    return 0
+
+
 def main() -> int:
     env = os.environ
     mode = env.get("MODE", "testnet")
@@ -571,10 +589,16 @@ def main() -> int:
     home = Path(env.get("TRADER_HOME", Path(__file__).parent))
     if sys.argv[1:] == ["status"]:
         go, close, sma = signal(ex.klines(SMA_HOURS + 2), int(time.time() * 1000))
-        print(json.dumps({"mode": mode, "balances": {k: str(v) for k, v in ex.balances().items()},
+        bal = ex.balances()
+        price = ex.price()
+        mine = {k: str(v) for k, v in bal.items() if k.split("_")[0] in (BASE, QUOTE)}
+        equity = bal.get(QUOTE, Decimal(0)) + bal.get(BASE, Decimal(0)) * price
+        print(json.dumps({"mode": mode, "balances": mine, "usdt_plus_btc_value": f"{equity:.2f}",
                           "open_orders": ex.open_orders(), "buy_signal": go,
                           "close": str(close), "sma168": f"{sma:.2f}"}, indent=1))  # fmt: skip
         return 0
+    if sys.argv[1:] == ["testnet-flatten"]:
+        return testnet_flatten(ex, mode)
     bot = Bot(ex, home, Decimal(env["START_EQUITY"]), alert)
     if sys.argv[1:] == ["resume"]:
         print(bot.resume())

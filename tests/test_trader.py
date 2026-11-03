@@ -618,3 +618,18 @@ def test_ambiguous_sell_is_not_repeated_while_unresolved(tmp_path: Path) -> None
     ex.sell_lost = ex.sell_partial = False
     assert b.step() == "closed at market"
     assert kinds(ex).count("sell") == 2
+
+
+# --- testnet-flatten ------------------------------------------------------------
+
+
+def test_testnet_flatten_refuses_live_mode() -> None:
+    ex = Fake(btc="1")
+    assert t.testnet_flatten(ex, "live") == 2  # type: ignore[arg-type]
+    assert ex.calls == []
+
+
+def test_testnet_flatten_sells_all_free_btc() -> None:
+    ex = Fake(btc="1.000001234")
+    assert t.testnet_flatten(ex, "testnet") == 0  # type: ignore[arg-type]
+    assert ex.calls == [("sell", Decimal("1.00000"))]
