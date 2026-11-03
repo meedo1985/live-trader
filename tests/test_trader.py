@@ -1,5 +1,5 @@
 """Tests with a fake exchange: no network, no keys. Fault-injection cases
-cover the Sol findings LT1-S-1..12 and LT2-S-1..8."""
+cover the Sol findings LT1-S-1..12, LT2-S-1..8 and LT3-S-1..6."""
 
 from __future__ import annotations
 
@@ -114,8 +114,9 @@ class Fake:
 
     def cancel(self, cid: str) -> Any:
         self.calls.append(("cancel", cid))
-        for o in self.orders:  # Binance cancels the whole list
-            rest = Decimal(o["origQty"]) - Decimal(o["executedQty"])
+        if self.orders:  # Binance cancels the whole list; it locked the quantity once
+            o = self.orders[0]
+            rest = Decimal(o["origQty"]) - max(Decimal(x["executedQty"]) for x in self.orders)
             self.locked -= rest
             self.bal["BTC"] += rest
         self.orders = []
@@ -301,57 +302,14 @@ def test_incomplete_sell_is_reported_and_retried_next_step(tmp_path: Path) -> No
 # --- LT1-S-2, LT2-S-1: buy outcome unknown --------------------------------------
 
 
-def test_lost_buy_reply_is_settled_from_binance(tmp_path: Path) -> None:
-    ex = Fake()
-    ex.buy_lost = True
-    b = bot(tmp_path, ex)
-    assert b.step() == "protected"
-    assert kinds(ex) == ["buy", "oco"]
-    assert Decimal(b.state()["entry"]) == Decimal("100000")
 
 
-def test_ambiguous_buy_not_yet_visible_blocks_new_buys(tmp_path: Path) -> None:
-    """LT2-S-1: a timed-out buy Binance does not show yet stays pending and
-    blocks new buys; its BTC is protected; when it shows, it is settled."""
-    ex = Fake()
-    ex.buy_hidden = True
-    b = bot(tmp_path, ex)
-    assert b.step() == "flat; buy outcome unknown, checking again next step"
-    assert "pending_buy" in b.state()
-    assert b.step() == "protected"  # the BTC arrived: protected at current price
-    assert "pending_buy" in b.state()  # still unresolved
-    ex.hidden.clear()  # Binance now shows the fill
-    assert b.step() == "protected trade open"
-    assert "pending_buy" not in b.state()
-    assert Decimal(b.state()["entry"]) == Decimal("100000")
-    assert kinds(ex).count("buy") == 1
 
 
-def test_ambiguous_buy_unknown_after_an_hour_is_settled_as_none(tmp_path: Path) -> None:
-    ex = Fake()
-    b = bot(tmp_path, ex)
-    b.save({"pending_buy": {"id": "lt-buy-x", "at": int(time.time()) - 3700, "ambiguous": True}})
-    assert b.step() == "protected"  # settled as no order, then a normal new trade
-    assert kinds(ex) == ["buy", "oco"]
 
 
-def test_pending_buy_from_a_crash_is_settled_before_anything_else(tmp_path: Path) -> None:
-    ex = Fake()
-    b = bot(tmp_path, ex)
-    ex.market_buy(Decimal("10.00"), "lt-buy-crashed")  # executed; process then died
-    ex.calls.clear()
-    b.save({"pending_buy": {"id": "lt-buy-crashed", "at": int(time.time()), "ambiguous": False}})
-    assert b.step() == "protected"
-    assert kinds(ex) == ["oco"]
-    assert Decimal(b.state()["entry"]) == Decimal("100000")
 
 
-def test_rejected_buy_clears_pending_and_stays_flat(tmp_path: Path) -> None:
-    ex = Fake()
-    ex.buy_fails = True
-    b = bot(tmp_path, ex)
-    assert b.step() == "flat; buy did not fill"
-    assert "pending_buy" not in b.state()
 
 
 # --- LT1-S-3: protection must be placeable before buying ----------------------
@@ -417,16 +375,6 @@ def test_stop_file_blocks_new_trades(tmp_path: Path) -> None:
     assert ex.calls == []
 
 
-def test_halt_below_80_percent_stays_but_still_protects(tmp_path: Path) -> None:
-    ex = Fake(usdt="39.99")
-    b = bot(tmp_path, ex)
-    assert b.step().startswith("equity")
-    ex.bal["USDT"] = Decimal("100")
-    assert "halted" in b.step()
-    ex.bal["BTC"] = Decimal("0.0001")
-    b.save({**b.state(), "entry": "100000"})
-    assert b.step() == "protected"
-    assert kinds(ex) == ["oco"]
 
 
 # --- LT1-S-6, S-8, LT2-S-3: lock, state before money, logging never blocks -----
@@ -463,16 +411,210 @@ def test_unwritable_log_does_not_stop_protection(tmp_path: Path) -> None:
 # --- LT2-S-6: an ambiguous emergency sell is settled before another ------------
 
 
+# --- LT2-S-1, LT3-S-2..4: uncertain orders block new trades, never protection --
+
+
+def pending(kind: str, oid: str, age: int = 0) -> dict[str, Any]:
+    return {"kind": kind, "id": oid, "at": int(time.time()) - age}
+
+
+def test_lost_buy_reply_is_settled_next_step(tmp_path: Path) -> None:
+    ex = Fake()
+    ex.buy_lost = True
+    b = bot(tmp_path, ex)
+    assert b.step() == "flat; buy outcome unknown, checking again next step"
+    assert b.step() == "protected"  # Binance shows the fill: entry recorded, protected
+    assert kinds(ex) == ["buy", "oco"]
+    assert Decimal(b.state()["entry"]) == Decimal("100000")
+    assert b.state()["pending"] == []
+
+
+def test_ambiguous_buy_not_yet_visible_blocks_new_buys(tmp_path: Path) -> None:
+    ex = Fake()
+    ex.buy_hidden = True
+    b = bot(tmp_path, ex)
+    assert b.step() == "flat; buy outcome unknown, checking again next step"
+    assert b.step() == "protected"  # its BTC arrived: protected at the current price
+    assert len(b.state()["pending"]) == 1  # the buy is still unconfirmed
+    ex.hidden.clear()
+    assert b.step() == "protected trade open"
+    assert b.state()["pending"] == []
+    assert kinds(ex).count("buy") == 1
+
+
+def test_crash_after_submit_unknown_order_stays_pending_until_owner_clears(tmp_path: Path) -> None:
+    """LT3-S-3: a submitted intent with no visible order is never cleared by
+    itself; after an hour the owner is asked; `clear` removes it."""
+    ex = Fake()
+    b = bot(tmp_path, ex)
+    b.save({"pending": [pending("buy", "lt-buy-gone")]})
+    assert b.step() == "flat; waiting for 1 unconfirmed order(s)"
+    assert ex.calls == []
+    b.save({"pending": [pending("buy", "lt-buy-gone", age=3700)]})
+    b.step()
+    assert any("trader.py clear lt-buy-gone" in a for a in b.alerts)  # type: ignore[attr-defined]
+    assert b.clear("lt-buy-gone") == "cleared lt-buy-gone"
+    assert b.step() == "protected"  # a normal new trade
+    assert kinds(ex) == ["buy", "oco"]
+
+
+def test_pending_buy_from_a_crash_is_settled_before_anything_else(tmp_path: Path) -> None:
+    ex = Fake()
+    b = bot(tmp_path, ex)
+    ex.market_buy(Decimal("10.00"), "lt-buy-crashed")  # executed; process then died
+    ex.calls.clear()
+    b.save({"pending": [pending("buy", "lt-buy-crashed")]})
+    assert b.step() == "protected"
+    assert kinds(ex) == ["oco"]
+    assert Decimal(b.state()["entry"]) == Decimal("100000")
+
+
+def test_rejected_buy_clears_pending_and_stays_flat(tmp_path: Path) -> None:
+    ex = Fake()
+    ex.buy_fails = True
+    b = bot(tmp_path, ex)
+    assert b.step() == "flat; buy rejected"
+    assert b.state()["pending"] == []
+
+
+def test_unresolved_sell_blocks_a_new_buy(tmp_path: Path) -> None:
+    """LT3-S-2: no new buy while an earlier sell may still execute."""
+    ex = Fake()
+    b = bot(tmp_path, ex)
+    b.save({"pending": [pending("sell", "lt-sell-x")]})
+    assert b.step() == "flat; waiting for 1 unconfirmed order(s)"
+    assert ex.calls == []
+
+
+def test_query_errors_do_not_stop_protection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """LT3-S-4: a 429 on the pending-order query still lets BTC be protected."""
+    ex = Fake(usdt="40", btc="0.0001")
+
+    def limited(cid: str) -> dict[str, Any]:
+        raise t.TraderError("HTTP 429 too many requests")
+
+    monkeypatch.setattr(ex, "get_order", limited)
+    b = bot(tmp_path, ex, start="40")
+    b.save({"pending": [pending("buy", "lt-buy-x")], "entry": "100000"})
+    assert b.step() == "protected"
+    assert len(b.state()["pending"]) == 1
+
+
+def test_halt_below_80_percent_stays_but_still_protects(tmp_path: Path) -> None:
+    ex = Fake(usdt="39.99")
+    b = bot(tmp_path, ex)
+    assert b.step().startswith("equity")
+    ex.bal["USDT"] = Decimal("100")
+    assert "new trades stopped" in b.step()
+    ex.bal["BTC"] = Decimal("0.0001")
+    b.save({**b.state(), "entry": "100000"})
+    assert b.step() == "protected"
+    assert kinds(ex) == ["oco"]
+
+
+# --- LT3-S-1: coverage against total BTC ---------------------------------------
+
+
+def test_small_btc_beside_an_oco_is_added_to_the_protection(tmp_path: Path) -> None:
+    ex = Fake()
+    b = bot(tmp_path, ex)
+    b.step()  # bought ~0.0000999 and protected 0.00009
+    ex.bal["BTC"] += Decimal("0.00004")  # about 4 USDT: alone below the minimum
+    ex.calls.clear()
+    assert b.step() == "protected"
+    assert kinds(ex) == ["cancel", "oco"]
+    assert ex.calls[1][1] == Decimal("0.00013")
+
+
+def test_rounding_dust_beside_an_oco_is_left_alone(tmp_path: Path) -> None:
+    ex = Fake()
+    b = bot(tmp_path, ex)
+    b.step()  # leaves ~0.0000099 BTC below one lot step
+    ex.calls.clear()
+    assert b.step() == "protected trade open"
+    assert ex.calls == []
+
+
+# --- LT3-S-5: uncertain OCO placement or cancel --------------------------------
+
+
+def test_ambiguous_oco_not_visible_is_retried_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ex = Fake()
+    real = ex.oco_sell
+    tries: list[int] = []
+
+    def flaky(qty: Decimal, take: Decimal, stop: Decimal, tag: str) -> dict[str, Any]:
+        tries.append(1)
+        if len(tries) == 1:
+            raise t.Ambiguous("503")  # not accepted
+        return real(qty, take, stop, tag)
+
+    monkeypatch.setattr(ex, "oco_sell", flaky)
+    b = bot(tmp_path, ex)
+    assert b.step() == "protected"
+    assert len(tries) == 2
+    assert len(b.state()["pending"]) == 1  # the first, never-visible attempt
+
+
+def test_ambiguous_oco_that_was_accepted_counts_as_protected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ex = Fake()
+    real = ex.oco_sell
+
+    def accepted_reply_lost(qty: Decimal, take: Decimal, stop: Decimal, tag: str) -> dict[str, Any]:
+        real(qty, take, stop, tag)
+        raise t.Ambiguous("timeout")
+
+    monkeypatch.setattr(ex, "oco_sell", accepted_reply_lost)
+    b = bot(tmp_path, ex)
+    assert b.step() == "protected"
+    assert kinds(ex) == ["buy", "oco"]
+    assert b.state()["pending"] == []
+
+
+def test_cancel_with_lost_reply_still_reprotects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ex = Fake()
+    b = bot(tmp_path, ex)
+    b.step()
+    ex.bal["BTC"] += Decimal("0.0001")
+    real = ex.cancel
+
+    def lost(cid: str) -> Any:
+        real(cid)
+        raise t.Ambiguous("timeout")
+
+    monkeypatch.setattr(ex, "cancel", lost)
+    assert b.step() == "protected"
+
+
+# --- LT3-S-6: a forced liquidation stops new trades until the owner resumes -----
+
+
+def test_forced_sell_stops_new_trades_until_resume(tmp_path: Path) -> None:
+    ex = Fake()
+    ex.oco_fails = True
+    b = bot(tmp_path, ex)
+    assert b.step() == "closed at market"
+    ex.oco_fails = False
+    assert "new trades stopped: protection failed" in b.step()
+    assert kinds(ex) == ["buy", "oco", "sell"]  # no second buy
+    b.resume()
+    assert b.step() == "protected"
+    assert kinds(ex).count("buy") == 2
+
+
+# --- LT2-S-6: an ambiguous emergency sell is settled before another ------------
+
+
 def test_ambiguous_sell_is_not_repeated_while_unresolved(tmp_path: Path) -> None:
     ex = Fake(usdt="40", btc="0.0002", price="94000")
     ex.sell_lost = True
     ex.sell_partial = True  # half sold; Binance does not show the order yet
     b = bot(tmp_path, ex, start="40")
     b.save({"entry": "100000"})
-    assert b.step().startswith("sell incomplete")
-    assert "pending_sell" in b.state()
+    assert b.step() == "sell outcome unknown"
     assert b.step() == "unprotected BTC; an earlier sell is still unresolved"
     assert kinds(ex).count("sell") == 1
     ex.hidden.clear()  # Binance now shows the EXPIRED half sale
     ex.sell_lost = ex.sell_partial = False
     assert b.step() == "closed at market"
+    assert kinds(ex).count("sell") == 2

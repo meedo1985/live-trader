@@ -17,9 +17,16 @@ money you can afford to lose. Start: about $50.
   sending and Binance is asked for it); accept only this bot's own OCO as
   protection (any other open order pauses the bot); protect BTC that has no
   exits, or sell it and check the sale filled; only then consider a new trade.
-- An order whose reply was lost (timeout, Binance 5xx) stays "pending" until
-  Binance gives a final answer, or an hour of "no such order" passes; while a
-  buy is pending no new buy is sent, while a sell is pending no second sell.
+- **When it is not sure, it asks you.** An order whose outcome is uncertain
+  (lost reply, Binance 5xx or 429, "no such order" right after sending) stays
+  "pending": the bot keeps protecting what it holds but opens NO new trade.
+  If Binance still cannot confirm it after an hour you get a Telegram message:
+  look at the order on Binance, then run `trader.py clear <id>`.
+- **If protection fails and the bot has to sell at market, it stops new
+  trades** (no buy/sell loop burning fees) until you look and run
+  `trader.py resume`. The 80% account drop also stops new trades until `resume`.
+- Owner commands (on the server, as the `trader` user, with the env file):
+  `trader.py status`, `trader.py resume`, `trader.py clear <id>`.
 - Only this bot's own complete OCO, covering all sellable BTC, counts as
   protection; a partly filled or lone leg, or extra BTC beside the OCO, makes
   the bot cancel its own legs and protect everything held.
