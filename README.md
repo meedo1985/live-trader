@@ -10,13 +10,25 @@ USDT; then place one OCO on Binance: take profit +10%, stop -5% (market stop).
 money you can afford to lose. Start: about $50.
 
 ## Safety built in
-- Exits are held on Binance (OCO), so a crash of this program or the server
-  never leaves a trade unprotected.
-- One open trade at most. Unprotected BTC found at any step gets exits at once.
-- `touch /var/lib/live-trader/STOP` halts everything; delete it to resume.
-- Halts itself (permanently, until you edit `state/state.json`) if the account
-  falls below 80% of `START_EQUITY`.
+- Exits are held on Binance (OCO) once placed. **Gap:** between the buy filling
+  and the OCO being placed (normally under a second) a crash leaves BTC without
+  exits until the next hourly step, which protects it first.
+- Every step, in order: finish an interrupted buy (its id is saved before
+  sending and Binance is asked for it); accept only this bot's own OCO as
+  protection (any other open order pauses the bot); protect BTC that has no
+  exits, or sell it and check the sale filled; only then consider a new trade.
+- One open trade at most; one process at a time (file lock).
+- `touch /var/lib/live-trader/STOP` stops NEW trades (existing BTC is still
+  protected); delete it to resume.
+- Stops new trades permanently (until you edit `state/state.json`) if USDT +
+  BTC falls below 80% of `START_EQUITY`.
 - Testnet unless `MODE=live`.
+- **Use an account (or sub-account) that holds only USDT and BTC for this bot,**
+  and place no orders on BTCUSDT yourself: the bot pauses if it sees them, and
+  its 80% check counts only USDT and BTC.
+- Leftover BTC below Binance's minimum order (about 5 USDT) cannot be sold; it
+  stays in the account and is included in the next trade's exits.
+- A `STOP_LOSS` exit is a market order: in a fast drop it can fill below -5%.
 - API key: **enable Spot trading only. Never enable withdrawals. Restrict it to
   the server's IP address.**
 
