@@ -62,7 +62,16 @@ class TraderError(Exception):
 
 
 class UnknownOrder(TraderError):
-    """Binance answered -2013: no such order."""
+    """Binance answered -2013: no such order (yet: a timed-out order may still
+    appear, LT2-S-1)."""
+
+
+class Ambiguous(TraderError):
+    """The request's outcome is unknown: timeout, reset or HTTP 5xx (Binance:
+    "the execution status is unknown")."""
+
+
+SETTLE_AFTER_S = 3600  # an ambiguous order still unknown after an hour never happened
 
 
 # --- Binance REST (signed requests per the Spot API docs) --------------------
@@ -98,9 +107,10 @@ class Binance:
             text = e.read()[:300]
             if b'"code":-2013' in text:
                 raise UnknownOrder(f"{path}: no such order") from e
-            raise TraderError(f"{method} {path}: HTTP {e.code} {text!r}") from e
+            kind = Ambiguous if e.code >= 500 else TraderError
+            raise kind(f"{method} {path}: HTTP {e.code} {text!r}") from e
         except (OSError, ValueError) as e:  # timeout, reset, bad JSON: outcome unknown
-            raise TraderError(f"{method} {path}: {type(e).__name__}: {e}") from e
+            raise Ambiguous(f"{method} {path}: {type(e).__name__}: {e}") from e
 
     def klines(self, limit: int) -> list[list[Any]]:
         return self._call("GET", "/api/v3/klines",
@@ -112,6 +122,15 @@ class Binance:
 
     def price(self) -> Decimal:
         return Decimal(self._call("GET", "/api/v3/ticker/price", {"symbol": SYMBOL}, False)["price"])
+
+    def avg_price(self) -> Decimal:
+        """The weighted average price the PERCENT_PRICE filters use."""
+        return Decimal(self._call("GET", "/api/v3/avgPrice", {"symbol": SYMBOL}, False)["price"])
+
+    def cancel(self, client_id: str) -> Any:
+        """Cancel one order; for an OCO leg Binance cancels the whole list."""
+        return self._call("DELETE", "/api/v3/order",
+                          {"symbol": SYMBOL, "origClientOrderId": client_id}, True)  # fmt: skip
 
     def balances(self) -> dict[str, Decimal]:
         acct = self._call("GET", "/api/v3/account", {"omitZeroBalances": "true"}, True)
@@ -196,48 +215,63 @@ def min_notional(f: dict[str, dict[str, Any]]) -> Decimal:
     return Decimal(flt.get("minNotional", "5"))
 
 
-def problems(e: Exits, f: dict[str, dict[str, Any]], last: Decimal) -> list[str]:
-    """Why Binance would reject this OCO now (filters doc), [] if placeable.
-    PERCENT_PRICE_BY_SIDE is checked against the last price, an approximation
-    of Binance's weighted average price."""
+def problems(e: Exits, f: dict[str, dict[str, Any]], last: Decimal, avg: Decimal) -> list[str]:
+    """Why Binance would reject this SELL OCO now (filters doc), [] if
+    placeable. `last` is the last trade price (OCO price ordering), `avg` the
+    weighted average price the PERCENT_PRICE filters use (LT2-S-7). Both legs
+    have the same quantity, so the stop leg (the lower price) bounds the
+    minimum notional and the take-profit leg the maximum."""
     out = []
     if not e.stop < last < e.take:
         out.append(f"price {last} not between stop {e.stop} and take {e.take}")
     lot = f["LOT_SIZE"]
-    if e.qty < Decimal(lot.get("minQty", "0")) or e.qty <= 0:
+    if e.qty <= 0 or e.qty < Decimal(lot.get("minQty", "0")):
         out.append(f"quantity {e.qty} below minQty")
+    if Decimal(lot.get("maxQty", "0")) and e.qty > Decimal(lot["maxQty"]):
+        out.append(f"quantity {e.qty} above maxQty")
     if e.qty * e.stop < min_notional(f) * NOTIONAL_MARGIN:
         out.append(f"stop leg {e.qty * e.stop:.2f} USDT too close to minimum order")
+    cap = Decimal((f.get("NOTIONAL") or {}).get("maxNotional", "0"))
+    if cap and e.qty * e.take > cap:
+        out.append("take leg above maxNotional")
     pf = f["PRICE_FILTER"]
     for name, p in (("take", e.take), ("stop", e.stop)):
         lo, hi = Decimal(pf.get("minPrice", "0")), Decimal(pf.get("maxPrice", "0"))
         if (lo and p < lo) or (hi and p > hi):
             out.append(f"{name} {p} outside PRICE_FILTER")
-    side = f.get("PERCENT_PRICE_BY_SIDE")
-    if side:
-        if e.take > last * Decimal(side["askMultiplierUp"]):
-            out.append("take above PERCENT_PRICE_BY_SIDE")
-        if e.stop < last * Decimal(side["askMultiplierDown"]):
-            out.append("stop below PERCENT_PRICE_BY_SIDE")
+    for name, up, down in (("PERCENT_PRICE_BY_SIDE", "askMultiplierUp", "askMultiplierDown"),
+                           ("PERCENT_PRICE", "multiplierUp", "multiplierDown")):  # fmt: skip
+        flt = f.get(name)
+        if flt:
+            if e.take > avg * Decimal(flt[up]):
+                out.append(f"take above {name}")
+            if e.stop < avg * Decimal(flt[down]):
+                out.append(f"stop below {name}")
     return out
 
 
-def own_protection(orders: list[dict[str, Any]]) -> str | None:
-    """None iff the open orders are exactly this bot's OCO: one SELL LIMIT_MAKER
-    and one SELL STOP_LOSS in the same order list, with this bot's ids
-    (LT1-S-4); otherwise why not."""
-    ours = sorted(
-        (o["type"], o["side"], o["orderListId"])
-        for o in orders
-        if str(o.get("clientOrderId", "")).startswith((TP_ID, SL_ID))
+@dataclass(frozen=True)
+class Orders:
+    """The open BTCUSDT orders, classified (LT1-S-4, LT2-S-2, S-4)."""
+
+    foreign: list[dict[str, Any]]  # not placed by this bot
+    ours: list[dict[str, Any]]  # this bot's OCO legs
+    pair_qty: Decimal | None  # covered quantity iff `ours` is one complete SELL OCO
+
+
+def classify(orders: list[dict[str, Any]]) -> Orders:
+    ours = [o for o in orders if str(o.get("clientOrderId", "")).startswith((TP_ID, SL_ID))]
+    foreign = [o for o in orders if o not in ours]
+    complete = (
+        len(ours) == 2
+        and {o["type"] for o in ours} == {"LIMIT_MAKER", "STOP_LOSS"}
+        and {o["side"] for o in ours} == {"SELL"}
+        and ours[0]["orderListId"] == ours[1]["orderListId"] != -1
+        and ours[0]["origQty"] == ours[1]["origQty"]
+        and all(Decimal(o.get("executedQty", "0")) == 0 for o in ours)
+        and len({o["clientOrderId"].split("-", 2)[2] for o in ours}) == 1  # one tag
     )
-    if len(ours) != len(orders):
-        return "open orders not placed by this bot"
-    if len(ours) != 2 or {t for t, _, _ in ours} != {"LIMIT_MAKER", "STOP_LOSS"}:
-        return f"incomplete protection: {ours}"
-    if {s for _, s, _ in ours} != {"SELL"} or ours[0][2] != ours[1][2] or ours[0][2] == -1:
-        return f"protection legs not one SELL OCO: {ours}"
-    return None
+    return Orders(foreign, ours, Decimal(ours[0]["origQty"]) if complete else None)
 
 
 @contextmanager
@@ -270,12 +304,16 @@ class Bot:
         self.log_file = home / "logs" / "trades.jsonl"
 
     def log(self, event: str, **data: Any) -> None:
-        self.log_file.parent.mkdir(parents=True, exist_ok=True)
+        """Best effort: a log failure never stops protection (LT2-S-3)."""
         rec = {"t": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "event": event,
                **{k: str(v) for k, v in data.items()}}  # fmt: skip
-        with self.log_file.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec) + "\n")
         print(json.dumps(rec))
+        try:
+            self.log_file.parent.mkdir(parents=True, exist_ok=True)
+            with self.log_file.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec) + "\n")
+        except OSError as e:
+            print(f"log write failed: {e}", file=sys.stderr)
 
     def state(self) -> dict[str, Any]:
         return json.loads(self.state_file.read_text()) if self.state_file.exists() else {}
@@ -293,32 +331,47 @@ class Bot:
     def _step(self) -> str:
         st = self.state()
         f = self.ex.filters()
-        if "pending_buy" in st:  # 2: a buy whose outcome was not recorded
-            self._settle_buy(st, st["pending_buy"])
-        orders = self.ex.open_orders()
-        if orders:  # 3
-            why = own_protection(orders)
-            if why is None:
-                return "protected trade open"
+        # 2: orders whose outcome is not yet known (LT1-S-2, LT2-S-1, S-6)
+        buy_open = "pending_buy" in st and not self._settle(st, "pending_buy")
+        sell_open = "pending_sell" in st and not self._settle(st, "pending_sell")
+        price = self.ex.price()
+        orders = classify(self.ex.open_orders())
+        if orders.foreign:  # 3
+            why = "open orders not placed by this bot"
             self.alert(f"Trader paused: {why}. Check Binance; no action taken.")
             return f"paused: {why}"
-        price = self.ex.price()
-        bal = self.ex.balances()
-        held = bal.get(f"{BASE}_free", Decimal(0))
-        if held * price >= min_notional(f):  # 4: BTC without exits
-            return self._protect(st, held, f)
+        free = self.ex.balances().get(f"{BASE}_free", Decimal(0))
+        if orders.pair_qty is not None:
+            if free * price < min_notional(f):
+                return "protected trade open"
+            why = f"{free} BTC not covered by the open OCO"  # LT2-S-4
+        elif orders.ours:
+            why = "incomplete or partly filled OCO"  # LT2-S-2
+        else:
+            why = ""
+        if why:  # cancel this bot's legs, then protect everything held
+            self.log("CANCEL_OCO", reason=why)
+            self.ex.cancel(orders.ours[0]["clientOrderId"])
+            free = self.ex.balances().get(f"{BASE}_free", Decimal(0))
+        if free * price >= min_notional(f):  # 4: BTC without exits
+            if sell_open:
+                return "unprotected BTC; an earlier sell is still unresolved"
+            return self._protect(st, free, f)
         if "entry" in st:  # the last trade has closed (an exit filled)
-            self.log("CLOSED", entry=st.pop("entry"), leftover_btc=held)
+            self.log("CLOSED", entry=st.pop("entry"), leftover_btc=free)
             self.save(st)
             self.alert("Trader: trade closed.")
-        return self._maybe_enter(st, f, price, bal)  # 5
+        if buy_open:
+            return "flat; an earlier buy is still unresolved"
+        return self._maybe_enter(st, f, price)  # 5
 
     def _maybe_enter(self, st: dict[str, Any], f: dict[str, dict[str, Any]],
-                     price: Decimal, bal: dict[str, Decimal]) -> str:  # fmt: skip
+                     price: Decimal) -> str:  # fmt: skip
         if (self.home / "STOP").exists():
             return "flat; STOP file present, no new trades"
         if st.get("halted"):
             return f"flat; halted: {st['halted']}"
+        bal = self.ex.balances()
         equity = bal.get(QUOTE, Decimal(0)) + bal.get(BASE, Decimal(0)) * price
         if equity < self.start * HALT_AT:
             st["halted"] = f"equity {equity:.2f} < {HALT_AT} x start {self.start}"
@@ -330,74 +383,98 @@ class Bot:
         if not go:
             return f"flat; close {close} <= SMA168 {sma:.2f}; equity {equity:.2f}"
         spend = floor_to(bal.get(f"{QUOTE}_free", Decimal(0)) * FRACTION, "0.01")
-        # LT1-S-3: the exits this buy would need must be placeable after fees
+        # LT1-S-3: a gate only; the real exits are checked again after the fill
         guess = exits(price, spend / price * (1 - FEE_MARGIN), f)
-        why = problems(guess, f, price)
+        why = problems(guess, f, price, self.ex.avg_price())
         if why:
             return f"flat; a {spend} USDT trade could not be protected: {'; '.join(why)}"
         cid = f"{BUY_ID}{uuid.uuid4().hex[:20]}"
-        st["pending_buy"] = cid
+        st["pending_buy"] = {"id": cid, "at": int(time.time()), "ambiguous": False}
         self.save(st)  # written before any money moves (LT1-S-2, S-8)
         try:
             self.ex.market_buy(spend, cid)
-        except TraderError as e:
+        except Ambiguous as e:
+            st["pending_buy"]["ambiguous"] = True
+            self.save(st)
             self.log("BUY_UNCLEAR", client_id=cid, error=e)
-        if not self._settle_buy(st, cid):
+        except TraderError as e:  # a definite rejection: no order exists
+            self.log("BUY_REJECTED", client_id=cid, error=e)
+        if not self._settle(st, "pending_buy"):
+            return "flat; buy outcome unknown, checking again next step"
+        if "entry" not in st:
             return "flat; buy did not fill"
         held = self.ex.balances().get(f"{BASE}_free", Decimal(0))  # after the BTC fee
         return self._protect(st, held, f)
 
-    def _settle_buy(self, st: dict[str, Any], cid: str) -> bool:
-        """Ask Binance what the buy `cid` did; record its fill. True iff it bought."""
+    def _settle(self, st: dict[str, Any], key: str) -> bool:
+        """Ask Binance for the pending order `st[key]`. True iff its outcome is
+        final (and recorded); False keeps it pending: Binance cannot answer
+        now, or an ambiguous order is still invisible but under an hour old."""
+        p = st[key]
         try:
-            o = self.ex.get_order(cid)
+            o = self.ex.get_order(p["id"])
         except UnknownOrder:
-            o = {"status": "UNKNOWN", "executedQty": "0", "cummulativeQuoteQty": "0"}
-        qty, cost = Decimal(o["executedQty"]), Decimal(o["cummulativeQuoteQty"])
+            if p["ambiguous"] and time.time() - p["at"] < SETTLE_AFTER_S:
+                return False
+            o = {"status": "NONE", "executedQty": "0", "cummulativeQuoteQty": "0"}
+        except Ambiguous:
+            return False
         if o["status"] in ("NEW", "PARTIALLY_FILLED", "PENDING_NEW"):
-            raise TraderError(f"buy {cid} still {o['status']}; will settle next step")
-        st.pop("pending_buy", None)
-        if qty > 0:
-            st["entry"] = str(cost / qty)
-            self.log("BUY", client_id=cid, qty=qty, cost=cost, entry=st["entry"])
+            return False
+        del st[key]
+        qty = Decimal(o["executedQty"])
+        if key == "pending_buy" and qty > 0:
+            st["entry"] = str(Decimal(o["cummulativeQuoteQty"]) / qty)
+        self.log("SETTLED", order=p["id"], status=o["status"], executed=qty)
         self.save(st)
-        return qty > 0
+        return True
 
     def _protect(self, st: dict[str, Any], held: Decimal, f: dict[str, dict[str, Any]]) -> str:
         last = self.ex.price()
         entry = Decimal(st["entry"]) if "entry" in st else last
         e = exits(entry, held, f)
-        why = problems(e, f, last)
+        why = problems(e, f, last, self.ex.avg_price())
         if not why:
             try:
                 self.ex.oco_sell(e.qty, e.take, e.stop, uuid.uuid4().hex[:16])
-                self.log("OCO", qty=e.qty, take=e.take, stop=e.stop, entry=entry)
-                self.alert(f"Trader holds {e.qty} BTC @ {entry:.2f}; "
-                           f"take profit {e.take}, stop {e.stop}.")  # fmt: skip
-                return "protected"
+            except Ambiguous as err:  # may exist: the next step finds and checks it
+                self.log("OCO_UNCLEAR", error=err)
+                return "protection outcome unknown, checking next step"
             except TraderError as err:
                 why = [f"OCO rejected: {err}"]
-        return self._sell_all(held, f, last, "; ".join(why))  # LT1-S-1
+            else:
+                self.alert(f"Trader holds {e.qty} BTC @ {entry:.2f}; "
+                           f"take profit {e.take}, stop {e.stop}.")  # fmt: skip
+                self.log("OCO", qty=e.qty, take=e.take, stop=e.stop, entry=entry)
+                return "protected"
+        return self._sell_all(st, held, f, last, "; ".join(why))  # LT1-S-1
 
-    def _sell_all(self, held: Decimal, f: dict[str, dict[str, Any]], last: Decimal,
-                  reason: str) -> str:  # fmt: skip
+    def _sell_all(self, st: dict[str, Any], held: Decimal, f: dict[str, dict[str, Any]],
+                  last: Decimal, reason: str) -> str:  # fmt: skip
         qty = floor_to(held, f["LOT_SIZE"]["stepSize"])
         if qty * last < min_notional(f):
             self.alert(f"Trader: {held} BTC unprotected and below Binance's minimum to sell.")
             return "unprotected dust"
         cid = f"{SELL_ID}{uuid.uuid4().hex[:20]}"
+        st["pending_sell"] = {"id": cid, "at": int(time.time()), "ambiguous": False}
+        self.save(st)
         try:
             self.ex.market_sell(qty, cid)
-        except TraderError as err:
+        except Ambiguous as err:
+            st["pending_sell"]["ambiguous"] = True
+            self.save(st)
             self.log("SELL_UNCLEAR", client_id=cid, error=err)
+        except TraderError as err:
+            self.log("SELL_REJECTED", client_id=cid, error=err)
         try:
             o = self.ex.get_order(cid)
-        except UnknownOrder:
+        except TraderError:
             o = {"status": "UNKNOWN", "executedQty": "0"}
         done = o["status"] == "FILLED" and Decimal(o["executedQty"]) == qty
+        self._settle(st, "pending_sell")  # final now, or kept for the next step
         self.log("SELL", client_id=cid, qty=qty, status=o["status"],
                  executed=o["executedQty"], reason=reason)  # fmt: skip
-        if not done:  # LT1-S-7: next step finds the BTC and tries again
+        if not done:  # LT1-S-7: the next step settles it, then retries
             self.alert(f"Trader: emergency sell of {qty} BTC is {o['status']} "
                        f"({reason}). Check Binance now.")  # fmt: skip
             return f"sell incomplete ({o['status']})"
@@ -436,8 +513,8 @@ def main() -> int:
     try:
         print(f"[{mode}] {bot.step()}")
     except TraderError as e:
+        alert(f"Trader error ({mode}): {e}")  # before the log (LT2-S-3)
         bot.log("ERROR", error=e)
-        alert(f"Trader error ({mode}): {e}")
         return 1
     return 0
 

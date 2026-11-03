@@ -17,7 +17,15 @@ money you can afford to lose. Start: about $50.
   sending and Binance is asked for it); accept only this bot's own OCO as
   protection (any other open order pauses the bot); protect BTC that has no
   exits, or sell it and check the sale filled; only then consider a new trade.
-- One open trade at most; one process at a time (file lock).
+- An order whose reply was lost (timeout, Binance 5xx) stays "pending" until
+  Binance gives a final answer, or an hour of "no such order" passes; while a
+  buy is pending no new buy is sent, while a sell is pending no second sell.
+- Only this bot's own complete OCO, covering all sellable BTC, counts as
+  protection; a partly filled or lone leg, or extra BTC beside the OCO, makes
+  the bot cancel its own legs and protect everything held.
+- One open trade at most; one process at a time (file lock). systemd creates
+  the state folder (`StateDirectory=live-trader`). A log write failure never
+  stops protection.
 - `touch /var/lib/live-trader/STOP` stops NEW trades (existing BTC is still
   protected); delete it to resume.
 - Stops new trades permanently (until you edit `state/state.json`) if USDT +

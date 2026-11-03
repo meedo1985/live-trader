@@ -15,4 +15,6 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/var/lib/live-trader
+# systemd creates /var/lib/live-trader owned by User= (LT2-S-5)
+StateDirectory=live-trader
+StateDirectoryMode=0700

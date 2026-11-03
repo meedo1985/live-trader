@@ -1,10 +1,14 @@
 """Tests with a fake exchange: no network, no keys. Fault-injection cases
-cover the Sol review findings LT1-S-1..12."""
+cover the Sol findings LT1-S-1..12 and LT2-S-1..8."""
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import io
 import sys
 import time
+import urllib.error
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -16,8 +20,8 @@ import trader as t  # noqa: E402
 
 FILTERS = {
     "PRICE_FILTER": {"minPrice": "0.01", "maxPrice": "1000000", "tickSize": "0.01000000"},
-    "LOT_SIZE": {"minQty": "0.00001", "stepSize": "0.00001000"},
-    "NOTIONAL": {"minNotional": "5.00000000"},
+    "LOT_SIZE": {"minQty": "0.00001", "maxQty": "9000", "stepSize": "0.00001000"},
+    "NOTIONAL": {"minNotional": "5.00000000", "maxNotional": "9000000"},
     "PERCENT_PRICE_BY_SIDE": {"askMultiplierUp": "5", "askMultiplierDown": "0.2"},
 }
 HOUR = 3_600_000
@@ -33,12 +37,15 @@ def candles(closes: list[float], now_ms: int) -> list[list[Any]]:
 class Fake:
     def __init__(self, usdt: str = "50", btc: str = "0", price: str = "100000") -> None:
         self.bal = {"USDT": Decimal(usdt), "BTC": Decimal(btc)}
+        self.locked = Decimal(0)
         self.p = Decimal(price)
         self.orders: list[dict[str, Any]] = []
         self.calls: list[tuple[Any, ...]] = []
         self.placed: dict[str, dict[str, Any]] = {}
+        self.hidden: set[str] = set()  # placed but not yet visible to get_order
         self.closes = [90000.0] * 168 + [100000.0, 100500.0]  # above the average
-        self.buy_fails = self.buy_lost = self.oco_fails = self.sell_partial = False
+        self.buy_fails = self.buy_lost = self.buy_hidden = self.oco_fails = False
+        self.sell_partial = self.sell_lost = False
 
     def filters(self) -> dict[str, Any]:
         return FILTERS
@@ -46,8 +53,12 @@ class Fake:
     def price(self) -> Decimal:
         return self.p
 
+    def avg_price(self) -> Decimal:
+        return self.p
+
     def balances(self) -> dict[str, Decimal]:
-        return {**self.bal, "USDT_free": self.bal["USDT"], "BTC_free": self.bal["BTC"]}
+        return {"USDT": self.bal["USDT"], "BTC": self.bal["BTC"] + self.locked,
+                "USDT_free": self.bal["USDT"], "BTC_free": self.bal["BTC"]}  # fmt: skip
 
     def open_orders(self) -> list[dict[str, Any]]:
         return self.orders
@@ -56,7 +67,7 @@ class Fake:
         return candles(self.closes, int(time.time() * 1000))
 
     def get_order(self, cid: str) -> dict[str, Any]:
-        if cid not in self.placed:
+        if cid not in self.placed or cid in self.hidden:
             raise t.UnknownOrder(cid)
         return self.placed[cid]
 
@@ -69,8 +80,10 @@ class Fake:
         self.bal["BTC"] += qty * Decimal("0.999")  # 0.1% fee taken in BTC
         self.placed[cid] = {"status": "FILLED", "executedQty": str(qty),
                             "cummulativeQuoteQty": str(qty * self.p)}  # fmt: skip
-        if self.buy_lost:
-            raise t.TraderError("timeout")  # executed, reply lost
+        if self.buy_hidden:
+            self.hidden.add(cid)
+        if self.buy_lost or self.buy_hidden:
+            raise t.Ambiguous("timeout")  # executed, reply lost
         return self.placed[cid]
 
     def market_sell(self, qty: Decimal, cid: str) -> dict[str, Any]:
@@ -79,17 +92,33 @@ class Fake:
         self.bal["BTC"] -= done
         self.placed[cid] = {"status": "EXPIRED" if self.sell_partial else "FILLED",
                             "executedQty": str(done)}  # fmt: skip
+        if self.sell_lost:
+            self.hidden.add(cid)
+            raise t.Ambiguous("timeout")
         return self.placed[cid]
 
     def oco_sell(self, qty: Decimal, take: Decimal, stop: Decimal, tag: str) -> dict[str, Any]:
         self.calls.append(("oco", qty, take, stop))
         if self.oco_fails:
             raise t.TraderError("HTTP 400 Order would immediately match")
-        self.bal["BTC"] -= qty  # locked by the OCO
-        self.orders = [
-            {"type": "LIMIT_MAKER", "side": "SELL", "orderListId": 7, "clientOrderId": t.TP_ID + tag},
-            {"type": "STOP_LOSS", "side": "SELL", "orderListId": 7, "clientOrderId": t.SL_ID + tag},
-        ]
+        self.bal["BTC"] -= qty
+        self.locked += qty
+        self.orders = [self.leg("LIMIT_MAKER", t.TP_ID + tag, qty),
+                       self.leg("STOP_LOSS", t.SL_ID + tag, qty)]  # fmt: skip
+        return {}
+
+    @staticmethod
+    def leg(kind: str, cid: str, qty: Decimal, executed: str = "0") -> dict[str, Any]:
+        return {"type": kind, "side": "SELL", "orderListId": 7, "clientOrderId": cid,
+                "origQty": str(qty), "executedQty": executed}  # fmt: skip
+
+    def cancel(self, cid: str) -> Any:
+        self.calls.append(("cancel", cid))
+        for o in self.orders:  # Binance cancels the whole list
+            rest = Decimal(o["origQty"]) - Decimal(o["executedQty"])
+            self.locked -= rest
+            self.bal["BTC"] += rest
+        self.orders = []
         return {}
 
 
@@ -98,6 +127,10 @@ def bot(tmp_path: Path, ex: Fake, start: str = "50") -> t.Bot:
     b = t.Bot(ex, tmp_path, Decimal(start), alerts.append)  # type: ignore[arg-type]
     b.alerts = alerts  # type: ignore[attr-defined]
     return b
+
+
+def kinds(ex: Fake) -> list[str]:
+    return [c[0] for c in ex.calls]
 
 
 # --- pure pieces --------------------------------------------------------------
@@ -123,11 +156,25 @@ def test_exits_never_risk_more_than_5_percent_or_take_more_than_10() -> None:
     assert entry * Decimal("1.10") - Decimal("0.01") < e.take <= entry * Decimal("1.10")
 
 
-def test_signature_matches_binance_docs_example() -> None:
-    # Binance Spot API docs, SIGNED endpoint example (HMAC-SHA256)
-    import hashlib
-    import hmac
+def test_problems_lists_filter_violations() -> None:
+    p = Decimal("100000")
+    e = t.Exits(Decimal("0.0001"), Decimal("110000"), Decimal("95000"))
+    assert t.problems(e, FILTERS, p, p) == []
+    small = t.Exits(Decimal("0.00004"), Decimal("110000"), Decimal("95000"))
+    assert any("minimum order" in x for x in t.problems(small, FILTERS, p, p))
+    assert any("not between" in x for x in t.problems(e, FILTERS, Decimal("111000"), p))
 
+
+def test_percent_price_uses_the_average_price_not_the_last() -> None:
+    # Sol's example: last 100, average 105, askMultiplierDown 0.95 -> stop >= 99.75
+    f = {**FILTERS, "PERCENT_PRICE_BY_SIDE": {"askMultiplierUp": "5", "askMultiplierDown": "0.95"}}
+    e = t.Exits(Decimal("1"), Decimal("110"), Decimal("95"))
+    assert any("PERCENT_PRICE_BY_SIDE" in x for x in t.problems(e, f, Decimal("100"), Decimal("105")))
+    f2 = {**FILTERS, "PERCENT_PRICE": {"multiplierUp": "1.05", "multiplierDown": "0.5"}}
+    assert any("take above PERCENT_PRICE" in x for x in t.problems(e, f2, Decimal("100"), Decimal("100")))
+
+
+def test_signature_matches_binance_docs_example() -> None:
     secret = "NhqPtmdSJYdKjVHjA7PZj4Mge3R5YNiP1e3UZjInClVN65XAbvqqM6A7H5fATj0j"
     body = ("symbol=LTCBTC&side=BUY&type=LIMIT&timeInForce=GTC&quantity=1&price=0.1"
             "&recvWindow=5000&timestamp=1499827319559")
@@ -136,15 +183,54 @@ def test_signature_matches_binance_docs_example() -> None:
 
 
 def test_query_signs_exactly_what_it_sends(monkeypatch: pytest.MonkeyPatch) -> None:
-    import hashlib
-    import hmac
-
     monkeypatch.setattr(t.time, "time", lambda: 1499827319.559)
     q = t.Binance("x", "k", "secret").query({"symbol": "BTCUSDT", "side": "BUY"}, True)
     body, sig = q.rsplit("&signature=", 1)
     assert body == "symbol=BTCUSDT&side=BUY&timestamp=1499827319559&recvWindow=5000"
     assert sig == hmac.new(b"secret", body.encode(), hashlib.sha256).hexdigest()
-    assert t.Binance("x", "k", "secret").query({"a": 1}, False) == "a=1"  # unsigned
+    assert t.Binance("x", "k", "secret").query({"a": 1}, False) == "a=1"
+
+
+class _Resp(io.BytesIO):
+    def __enter__(self) -> _Resp:
+        return self
+
+    def __exit__(self, *a: object) -> None:
+        pass
+
+
+def test_call_places_params_and_maps_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """LT2-S-8: GET in the URL, POST in the body with the key header; 4xx is a
+    definite rejection, 5xx and network errors are ambiguous, -2013 unknown."""
+    seen: list[Any] = []
+    outcome: list[Any] = [None]
+
+    def urlopen(req: Any, timeout: int) -> _Resp:
+        seen.append(req)
+        if outcome[0] is not None:
+            raise outcome[0]
+        return _Resp(b'{"ok": 1}')
+
+    monkeypatch.setattr(t.urllib.request, "urlopen", urlopen)
+    ex = t.Binance("https://h", "KEY", "s")
+    ex._call("GET", "/a", {"x": 1}, False)
+    assert seen[-1].full_url == "https://h/a?x=1" and seen[-1].data is None
+    ex._call("POST", "/b", {"y": 2}, True)
+    assert seen[-1].full_url == "https://h/b" and seen[-1].data.startswith(b"y=2&timestamp=")
+    assert seen[-1].get_header("X-mbx-apikey") == "KEY"
+
+    def http(code: int, body: bytes) -> urllib.error.HTTPError:
+        return urllib.error.HTTPError("u", code, "m", {}, io.BytesIO(body))  # type: ignore[arg-type]
+
+    for error, kind in ((http(400, b'{"code":-1013}'), t.TraderError),
+                        (http(400, b'{"code":-2013,"msg":"x"}'), t.UnknownOrder),
+                        (http(503, b"busy"), t.Ambiguous),
+                        (TimeoutError("slow"), t.Ambiguous)):  # fmt: skip
+        outcome[0] = error
+        with pytest.raises(kind) as caught:
+            ex._call("POST", "/c", {}, True)
+        if kind is t.TraderError:
+            assert not isinstance(caught.value, (t.Ambiguous, t.UnknownOrder))
 
 
 def test_start_equity_must_be_positive(tmp_path: Path) -> None:
@@ -197,9 +283,8 @@ def test_closed_trade_clears_entry(tmp_path: Path) -> None:
 def test_rejected_oco_sells_at_market_and_verifies(tmp_path: Path) -> None:
     ex = Fake()
     ex.oco_fails = True
-    b = bot(tmp_path, ex)
-    assert b.step() == "closed at market"
-    assert [c[0] for c in ex.calls] == ["buy", "oco", "sell"]
+    assert bot(tmp_path, ex).step() == "closed at market"
+    assert kinds(ex) == ["buy", "oco", "sell"]
 
 
 def test_incomplete_sell_is_reported_and_retried_next_step(tmp_path: Path) -> None:
@@ -210,19 +295,44 @@ def test_incomplete_sell_is_reported_and_retried_next_step(tmp_path: Path) -> No
     assert b.step() == "sell incomplete (EXPIRED)"
     assert any("Check Binance" in a for a in b.alerts)  # type: ignore[attr-defined]
     ex.sell_partial = False
-    assert b.step() == "closed at market"  # the remaining BTC is sold next step
+    assert b.step() == "closed at market"
 
 
-# --- LT1-S-2: buy reply lost --------------------------------------------------
+# --- LT1-S-2, LT2-S-1: buy outcome unknown --------------------------------------
 
 
 def test_lost_buy_reply_is_settled_from_binance(tmp_path: Path) -> None:
     ex = Fake()
     ex.buy_lost = True
     b = bot(tmp_path, ex)
-    assert b.step() == "protected"  # asked Binance, found the fill, protected it
-    assert [c[0] for c in ex.calls] == ["buy", "oco"]
+    assert b.step() == "protected"
+    assert kinds(ex) == ["buy", "oco"]
     assert Decimal(b.state()["entry"]) == Decimal("100000")
+
+
+def test_ambiguous_buy_not_yet_visible_blocks_new_buys(tmp_path: Path) -> None:
+    """LT2-S-1: a timed-out buy Binance does not show yet stays pending and
+    blocks new buys; its BTC is protected; when it shows, it is settled."""
+    ex = Fake()
+    ex.buy_hidden = True
+    b = bot(tmp_path, ex)
+    assert b.step() == "flat; buy outcome unknown, checking again next step"
+    assert "pending_buy" in b.state()
+    assert b.step() == "protected"  # the BTC arrived: protected at current price
+    assert "pending_buy" in b.state()  # still unresolved
+    ex.hidden.clear()  # Binance now shows the fill
+    assert b.step() == "protected trade open"
+    assert "pending_buy" not in b.state()
+    assert Decimal(b.state()["entry"]) == Decimal("100000")
+    assert kinds(ex).count("buy") == 1
+
+
+def test_ambiguous_buy_unknown_after_an_hour_is_settled_as_none(tmp_path: Path) -> None:
+    ex = Fake()
+    b = bot(tmp_path, ex)
+    b.save({"pending_buy": {"id": "lt-buy-x", "at": int(time.time()) - 3700, "ambiguous": True}})
+    assert b.step() == "protected"  # settled as no order, then a normal new trade
+    assert kinds(ex) == ["buy", "oco"]
 
 
 def test_pending_buy_from_a_crash_is_settled_before_anything_else(tmp_path: Path) -> None:
@@ -230,9 +340,9 @@ def test_pending_buy_from_a_crash_is_settled_before_anything_else(tmp_path: Path
     b = bot(tmp_path, ex)
     ex.market_buy(Decimal("10.00"), "lt-buy-crashed")  # executed; process then died
     ex.calls.clear()
-    b.save({"pending_buy": "lt-buy-crashed"})
+    b.save({"pending_buy": {"id": "lt-buy-crashed", "at": int(time.time()), "ambiguous": False}})
     assert b.step() == "protected"
-    assert [c[0] for c in ex.calls] == ["oco"]  # no second buy
+    assert kinds(ex) == ["oco"]
     assert Decimal(b.state()["entry"]) == Decimal("100000")
 
 
@@ -248,35 +358,45 @@ def test_rejected_buy_clears_pending_and_stays_flat(tmp_path: Path) -> None:
 
 
 def test_no_buy_when_the_exits_would_be_below_minimums(tmp_path: Path) -> None:
-    ex = Fake(usdt="28")  # 20% = 5.60: stop leg ~5.3 < 5 x 1.05 after fee and rounding
+    ex = Fake(usdt="28")
     out = bot(tmp_path, ex, start="28").step()
     assert out.startswith("flat; a 5.60 USDT trade could not be protected")
     assert ex.calls == []
 
 
-def test_problems_lists_filter_violations() -> None:
-    e = t.Exits(Decimal("0.00004"), Decimal("110000"), Decimal("95000"))
-    assert any("minimum order" in p for p in t.problems(e, FILTERS, Decimal("100000")))
-    e = t.Exits(Decimal("0.0001"), Decimal("110000"), Decimal("95000"))
-    assert t.problems(e, FILTERS, Decimal("100000")) == []
-    assert any("not between" in p for p in t.problems(e, FILTERS, Decimal("111000")))
-
-
-# --- LT1-S-4: only the bot's own OCO counts -----------------------------------
+# --- LT1-S-4, LT2-S-2, S-4: only a complete, covering OCO is protection --------
 
 
 def test_foreign_open_order_pauses_without_action(tmp_path: Path) -> None:
     ex = Fake()
-    ex.orders = [{"type": "LIMIT", "side": "BUY", "orderListId": -1, "clientOrderId": "web_123"}]
-    b = bot(tmp_path, ex)
-    assert b.step().startswith("paused: open orders not placed by this bot")
+    ex.orders = [{"type": "LIMIT", "side": "BUY", "orderListId": -1, "clientOrderId": "web_1",
+                  "origQty": "1", "executedQty": "0"}]  # fmt: skip
+    assert bot(tmp_path, ex).step().startswith("paused: open orders not placed by this bot")
     assert ex.calls == []
 
 
-def test_lone_take_profit_is_not_protection(tmp_path: Path) -> None:
+def test_partly_filled_take_profit_is_cancelled_and_rest_protected(tmp_path: Path) -> None:
+    """LT2-S-2: one leg partly filled, the other gone: cancel, protect the rest."""
+    ex = Fake(usdt="40")
+    ex.orders = [Fake.leg("LIMIT_MAKER", "lt-tp-a", Decimal("0.0002"), executed="0.00008")]
+    ex.locked = Decimal("0.00012")
+    b = bot(tmp_path, ex, start="40")
+    b.save({"entry": "100000"})
+    assert b.step() == "protected"
+    assert kinds(ex) == ["cancel", "oco"]
+    assert ex.calls[1][1] == Decimal("0.00012")
+
+
+def test_uncovered_btc_beside_an_oco_is_re_protected_in_full(tmp_path: Path) -> None:
+    """LT2-S-4: a deposit beside an open OCO is not left without exits."""
     ex = Fake()
-    ex.orders = [{"type": "LIMIT_MAKER", "side": "SELL", "orderListId": 7, "clientOrderId": "lt-tp-x"}]
-    assert bot(tmp_path, ex).step().startswith("paused: incomplete protection")
+    b = bot(tmp_path, ex)
+    b.step()  # bought and protected
+    ex.bal["BTC"] += Decimal("0.0001")  # about 10 USDT arrives
+    ex.calls.clear()
+    assert b.step() == "protected"
+    assert kinds(ex) == ["cancel", "oco"]
+    assert ex.calls[1][1] >= Decimal("0.00019")
 
 
 # --- LT1-S-5: STOP and halt never block protecting existing BTC ---------------
@@ -306,10 +426,10 @@ def test_halt_below_80_percent_stays_but_still_protects(tmp_path: Path) -> None:
     ex.bal["BTC"] = Decimal("0.0001")
     b.save({**b.state(), "entry": "100000"})
     assert b.step() == "protected"
-    assert [c[0] for c in ex.calls] == ["oco"]
+    assert kinds(ex) == ["oco"]
 
 
-# --- LT1-S-6, S-8: one process; state written before money moves --------------
+# --- LT1-S-6, S-8, LT2-S-3: lock, state before money, logging never blocks -----
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="fcntl lock is Linux-only")
@@ -330,3 +450,29 @@ def test_unwritable_state_means_no_buy(tmp_path: Path, monkeypatch: pytest.Monke
     with pytest.raises(OSError):
         b.step()
     assert ex.calls == []
+
+
+def test_unwritable_log_does_not_stop_protection(tmp_path: Path) -> None:
+    ex = Fake()
+    b = bot(tmp_path, ex)
+    (tmp_path / "logs").write_text("not a directory")  # every log write fails
+    assert b.step() == "protected"
+    assert kinds(ex) == ["buy", "oco"]
+
+
+# --- LT2-S-6: an ambiguous emergency sell is settled before another ------------
+
+
+def test_ambiguous_sell_is_not_repeated_while_unresolved(tmp_path: Path) -> None:
+    ex = Fake(usdt="40", btc="0.0002", price="94000")
+    ex.sell_lost = True
+    ex.sell_partial = True  # half sold; Binance does not show the order yet
+    b = bot(tmp_path, ex, start="40")
+    b.save({"entry": "100000"})
+    assert b.step().startswith("sell incomplete")
+    assert "pending_sell" in b.state()
+    assert b.step() == "unprotected BTC; an earlier sell is still unresolved"
+    assert kinds(ex).count("sell") == 1
+    ex.hidden.clear()  # Binance now shows the EXPIRED half sale
+    ex.sell_lost = ex.sell_partial = False
+    assert b.step() == "closed at market"
