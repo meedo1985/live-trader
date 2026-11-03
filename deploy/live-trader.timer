@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the small BTCUSDT trader two minutes after every hour
+
+[Timer]
+OnCalendar=*-*-* *:02:00
+Persistent=false
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

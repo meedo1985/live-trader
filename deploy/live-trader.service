@@ -1,0 +1,18 @@
+[Unit]
+Description=Small BTCUSDT trader, one hourly step (separate from aqt-paper)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=trader
+Group=trader
+WorkingDirectory=/opt/live-trader
+Environment=TRADER_HOME=/var/lib/live-trader
+EnvironmentFile=/etc/live-trader/env
+ExecStart=/usr/bin/python3 /opt/live-trader/trader.py
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/live-trader
