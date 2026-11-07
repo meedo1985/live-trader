@@ -660,20 +660,6 @@ def test_non_final_sell_reply_stays_pending(tmp_path: Path) -> None:
     assert [p["kind"] for p in b.state()["pending"]] == ["sell"]
 
 
-def test_old_state_keys_are_migrated(tmp_path: Path) -> None:
-    """LT4-S-1: pre-8d8f7c0 pending_buy/pending_sell/halted still count."""
-    ex = Fake()
-    b = bot(tmp_path, ex)
-    b.save({"pending_buy": {"id": "lt-buy-old", "at": 1, "ambiguous": True},
-            "pending_sell": {"id": "lt-sell-old", "at": 2, "ambiguous": False},
-            "halted": "equity low"})  # fmt: skip
-    st = b.state()
-    assert [(p["kind"], p["id"]) for p in st["pending"]] == [("buy", "lt-buy-old"), ("sell", "lt-sell-old")]
-    assert st["block"] == "equity low"
-    assert b.step().startswith("flat; waiting")
-    assert "buy" not in kinds(ex)
-
-
 def test_own_open_partial_buy_does_not_stop_protection(tmp_path: Path) -> None:
     """LT5-S-1: a pending buy still open (PARTIALLY_FILLED) is ours, not foreign:
     the filled BTC is protected and no second buy is made."""
@@ -695,3 +681,42 @@ def test_unknown_open_buy_id_still_pauses(tmp_path: Path) -> None:
     ex.orders = [{"type": "MARKET", "side": "BUY", "orderListId": -1, "clientOrderId": "lt-buy-other",
                   "origQty": "0.0002", "executedQty": "0"}]  # fmt: skip
     assert bot(tmp_path, ex).step().startswith("paused: open orders not placed by this bot")
+
+
+# --- review 2026-11-07: crash alert, owner commands take the lock -------------
+
+
+def test_any_crash_is_alerted_then_raised(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Finding 1: a non-TraderError crash still sends an alert (type only)."""
+    alerts: list[str] = []
+    monkeypatch.setenv("MODE", "testnet")
+    monkeypatch.setenv("BINANCE_API_KEY", "k")
+    monkeypatch.setenv("BINANCE_API_SECRET", "s")
+    monkeypatch.setenv("START_EQUITY", "50")
+    monkeypatch.setenv("TRADER_HOME", str(tmp_path))
+    monkeypatch.setattr(t, "telegram", lambda token, chat: alerts.append)
+    monkeypatch.setattr(sys, "argv", ["trader.py"])
+
+    def boom(self: t.Bot) -> str:
+        raise KeyError("status")
+
+    monkeypatch.setattr(t.Bot, "step", boom)
+    with pytest.raises(KeyError):
+        t.main()
+    assert alerts == ["Trader crashed (testnet): KeyError"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fcntl lock is Linux-only")
+def test_owner_commands_wait_for_a_running_step(tmp_path: Path) -> None:
+    """Finding 2: clear and resume refuse while a step holds the lock, so the
+    step cannot save over them; nothing is changed."""
+    b = bot(tmp_path, Fake())
+    b.save({"pending": [pending("buy", "lt-buy-x")], "block": "test"})
+    with t.single_instance(tmp_path / "state" / "lock"):
+        with pytest.raises(t.TraderError, match="another step"):
+            b.clear("lt-buy-x")
+        with pytest.raises(t.TraderError, match="another step"):
+            b.resume()
+    assert b.state()["pending"] and b.state()["block"] == "test"
+    assert b.clear("lt-buy-x") == "cleared lt-buy-x"
+    assert "was: test" in b.resume()

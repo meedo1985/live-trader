@@ -326,12 +326,6 @@ class Bot:
     def state(self) -> dict[str, Any]:
         st = json.loads(self.state_file.read_text()) if self.state_file.exists() else {}
         st.setdefault("pending", [])
-        for old, kind in (("pending_buy", "buy"), ("pending_sell", "sell")):  # LT4-S-1
-            if old in st:  # pre-8d8f7c0 state: still unresolved
-                p = st.pop(old)
-                st["pending"].append({"kind": kind, "id": p["id"], "at": p["at"]})
-        if "halted" in st:
-            st.setdefault("block", st.pop("halted"))
         return st
 
     def save(self, s: dict[str, Any]) -> None:
@@ -346,22 +340,27 @@ class Bot:
 
     # -- owner commands --------------------------------------------------------
 
+    # Owner commands take the step's lock, so a running step cannot save over
+    # their change (review 2026-11-07 finding 2).
+
     def resume(self) -> str:
-        st = self.state()
-        was = st.pop("block", None)
-        self.save(st)
+        with single_instance(self.home / "state" / "lock"):
+            st = self.state()
+            was = st.pop("block", None)
+            self.save(st)
         self.log("RESUME", was=was)
         return f"new trades allowed again (was: {was})"
 
     def clear(self, order_id: str) -> str:
         """The owner checked Binance and confirms order `order_id` needs no
         further tracking."""
-        st = self.state()
-        kept = [p for p in st["pending"] if p["id"] != order_id]
-        if len(kept) == len(st["pending"]):
-            return f"no pending order {order_id}"
-        st["pending"] = kept
-        self.save(st)
+        with single_instance(self.home / "state" / "lock"):
+            st = self.state()
+            kept = [p for p in st["pending"] if p["id"] != order_id]
+            if len(kept) == len(st["pending"]):
+                return f"no pending order {order_id}"
+            st["pending"] = kept
+            self.save(st)
         self.log("CLEARED", order=order_id)
         return f"cleared {order_id}"
 
@@ -624,6 +623,9 @@ def main() -> int:
         alert(f"Trader error ({mode}): {e}")  # before the log (LT2-S-3)
         bot.log("ERROR", error=e)
         return 1
+    except Exception as e:  # any other crash is alerted too (review finding 1)
+        alert(f"Trader crashed ({mode}): {type(e).__name__}")  # type only: no request text
+        raise
     return 0
 
 
