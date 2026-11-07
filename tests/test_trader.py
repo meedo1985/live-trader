@@ -720,3 +720,40 @@ def test_owner_commands_wait_for_a_running_step(tmp_path: Path) -> None:
     assert b.state()["pending"] and b.state()["block"] == "test"
     assert b.clear("lt-buy-x") == "cleared lt-buy-x"
     assert "was: test" in b.resume()
+
+
+# --- Astra AS-1, AS-2: start-up failures alerted; no key in error text -------
+
+
+def _env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, **extra: str) -> list[str]:
+    alerts: list[str] = []
+    for k, v in {"MODE": "testnet", "BINANCE_API_KEY": "k", "BINANCE_API_SECRET": "s",
+                 "START_EQUITY": "50", "TRADER_HOME": str(tmp_path), **extra}.items():  # fmt: skip
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(t, "telegram", lambda token, chat: alerts.append)
+    monkeypatch.setattr(sys, "argv", ["trader.py"])
+    return alerts
+
+
+def test_startup_failures_are_alerted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    alerts = _env(monkeypatch, tmp_path)
+    monkeypatch.delenv("START_EQUITY")
+    with pytest.raises(KeyError):
+        t.main()
+    assert alerts == ["Trader crashed (testnet): KeyError"]
+    alerts = _env(monkeypatch, tmp_path, START_EQUITY="abc")
+    with pytest.raises(ArithmeticError):  # decimal.InvalidOperation
+        t.main()
+    assert alerts == ["Trader crashed (testnet): InvalidOperation"]
+    alerts = _env(monkeypatch, tmp_path, START_EQUITY="0")
+    assert t.main() == 1 and alerts[0].startswith("Trader error (testnet): START_EQUITY")
+    alerts = _env(monkeypatch, tmp_path, MODE="prod")
+    assert t.main() == 1 and alerts == ["Trader error (?): MODE must be testnet or live"]
+
+
+def test_malformed_key_never_reaches_the_error_text() -> None:
+    """AS-2: Python's header check quotes the bad value; we keep only its type."""
+    ex = t.Binance("http://127.0.0.1:9", "abc\nSENTINEL-KEY", "s")
+    with pytest.raises(t.Ambiguous) as err:
+        ex.balances()
+    assert "SENTINEL-KEY" not in str(err.value)

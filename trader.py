@@ -114,7 +114,8 @@ class Binance:
             kind = Ambiguous if e.code >= 500 else TraderError
             raise kind(f"{method} {path}: HTTP {e.code} {text!r}") from e
         except (OSError, ValueError) as e:  # timeout, reset, bad JSON: outcome unknown
-            raise Ambiguous(f"{method} {path}: {type(e).__name__}: {e}") from e
+            # type only: Python's header check puts a malformed key in its text (AS-2)
+            raise Ambiguous(f"{method} {path}: {type(e).__name__}") from e
 
     def klines(self, limit: int) -> list[list[Any]]:
         return self._call("GET", "/api/v3/klines",
@@ -590,13 +591,27 @@ def testnet_flatten(ex: Binance, mode: str) -> int:
 
 
 def main() -> int:
+    """Alerts are set up first, so every failure, start-up included, reaches
+    the owner (AS-1): a TraderError exits 1, anything else is re-raised."""
     env = os.environ
+    alert = telegram(env.get("TELEGRAM_TOKEN", ""), env.get("TELEGRAM_CHAT", ""))
     mode = env.get("MODE", "testnet")
+    shown = mode if mode in URLS else "?"
+    try:
+        return _run(env, mode, alert)
+    except TraderError as e:
+        alert(f"Trader error ({shown}): {e}")
+        return 1
+    except Exception as e:  # any other crash; type only, no request text
+        alert(f"Trader crashed ({shown}): {type(e).__name__}")
+        raise
+
+
+def _run(env: Any, mode: str, alert: Any) -> int:
     if mode not in URLS:
         raise TraderError("MODE must be testnet or live")
     os.umask(0o077)  # state and logs readable by the trader user only (LT1-S-10)
     ex = Binance(URLS[mode], env["BINANCE_API_KEY"], env["BINANCE_API_SECRET"])
-    alert = telegram(env.get("TELEGRAM_TOKEN", ""), env.get("TELEGRAM_CHAT", ""))
     home = Path(env.get("TRADER_HOME", Path(__file__).parent))
     if sys.argv[1:] == ["status"]:
         go, close, sma = signal(ex.klines(SMA_HOURS + 2), int(time.time() * 1000))
@@ -623,9 +638,6 @@ def main() -> int:
         alert(f"Trader error ({mode}): {e}")  # before the log (LT2-S-3)
         bot.log("ERROR", error=e)
         return 1
-    except Exception as e:  # any other crash is alerted too (review finding 1)
-        alert(f"Trader crashed ({mode}): {type(e).__name__}")  # type only: no request text
-        raise
     return 0
 
 
