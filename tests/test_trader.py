@@ -46,6 +46,7 @@ class Fake:
         self.closes = [90000.0] * 168 + [100000.0, 100500.0]  # above the average
         self.buy_fails = self.buy_lost = self.buy_hidden = self.oco_fails = False
         self.sell_partial = self.sell_lost = False
+        self.reply_status = ""  # a non-final status in the order reply (LT4-S-2)
 
     def filters(self) -> dict[str, Any]:
         return FILTERS
@@ -84,7 +85,7 @@ class Fake:
             self.hidden.add(cid)
         if self.buy_lost or self.buy_hidden:
             raise t.Ambiguous("timeout")  # executed, reply lost
-        return self.placed[cid]
+        return {**self.placed[cid], "status": self.reply_status or "FILLED"}
 
     def market_sell(self, qty: Decimal, cid: str) -> dict[str, Any]:
         self.calls.append(("sell", qty))
@@ -95,7 +96,7 @@ class Fake:
         if self.sell_lost:
             self.hidden.add(cid)
             raise t.Ambiguous("timeout")
-        return self.placed[cid]
+        return {**self.placed[cid], **({"status": self.reply_status} if self.reply_status else {})}
 
     def oco_sell(self, qty: Decimal, take: Decimal, stop: Decimal, tag: str) -> dict[str, Any]:
         self.calls.append(("oco", qty, take, stop))
@@ -633,3 +634,41 @@ def test_testnet_flatten_sells_all_free_btc() -> None:
     ex = Fake(btc="1.000001234")
     assert t.testnet_flatten(ex, "testnet") == 0  # type: ignore[arg-type]
     assert ex.calls == [("sell", Decimal("1.00000"))]
+
+
+# --- LT4 repairs --------------------------------------------------------------
+
+
+def test_non_final_buy_reply_stays_pending_and_blocks_a_second_buy(tmp_path: Path) -> None:
+    """LT4-S-2: a NEW reply keeps the buy pending; the next step settles it, no 2nd buy."""
+    ex = Fake(usdt="100")
+    ex.reply_status = "NEW"
+    b = bot(tmp_path, ex)
+    assert b.step() == "buy NEW, checking again next step"
+    assert [p["kind"] for p in b.state()["pending"]] == ["buy"]
+    ex.reply_status = ""
+    assert b.step() == "protected"  # settled as FILLED by query, then protected
+    assert kinds(ex) == ["buy", "oco"]
+
+
+def test_non_final_sell_reply_stays_pending(tmp_path: Path) -> None:
+    """LT4-S-2: an emergency sell reported PARTIALLY_FILLED is not cleared."""
+    ex = Fake(btc="0.0001")
+    ex.reply_status = "PARTIALLY_FILLED"
+    b = bot(tmp_path, ex)
+    b._sell_all(b.state(), Decimal("0.0001"), ex.filters(), ex.p, "test")
+    assert [p["kind"] for p in b.state()["pending"]] == ["sell"]
+
+
+def test_old_state_keys_are_migrated(tmp_path: Path) -> None:
+    """LT4-S-1: pre-8d8f7c0 pending_buy/pending_sell/halted still count."""
+    ex = Fake()
+    b = bot(tmp_path, ex)
+    b.save({"pending_buy": {"id": "lt-buy-old", "at": 1, "ambiguous": True},
+            "pending_sell": {"id": "lt-sell-old", "at": 2, "ambiguous": False},
+            "halted": "equity low"})  # fmt: skip
+    st = b.state()
+    assert [(p["kind"], p["id"]) for p in st["pending"]] == [("buy", "lt-buy-old"), ("sell", "lt-sell-old")]
+    assert st["block"] == "equity low"
+    assert b.step().startswith("flat; waiting")
+    assert "buy" not in kinds(ex)

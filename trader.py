@@ -75,6 +75,7 @@ class Ambiguous(TraderError):
 
 
 SETTLE_AFTER_S = 3600  # after an hour unconfirmed, the owner is asked to check
+NOT_FINAL = ("NEW", "PARTIALLY_FILLED", "PENDING_NEW")  # the order may still execute
 
 
 # --- Binance REST (signed requests per the Spot API docs) --------------------
@@ -325,6 +326,12 @@ class Bot:
     def state(self) -> dict[str, Any]:
         st = json.loads(self.state_file.read_text()) if self.state_file.exists() else {}
         st.setdefault("pending", [])
+        for old, kind in (("pending_buy", "buy"), ("pending_sell", "sell")):  # LT4-S-1
+            if old in st:  # pre-8d8f7c0 state: still unresolved
+                p = st.pop(old)
+                st["pending"].append({"kind": kind, "id": p["id"], "at": p["at"]})
+        if "halted" in st:
+            st.setdefault("block", st.pop("halted"))
         return st
 
     def save(self, s: dict[str, Any]) -> None:
@@ -439,6 +446,9 @@ class Bot:
             self._done(st, intent, "REJECTED", Decimal(0), Decimal(0))
             self.log("BUY_REJECTED", client_id=cid, error=e)
             return "flat; buy rejected"
+        if o["status"] in NOT_FINAL:  # LT4-S-2: keep it pending; settled next step
+            self.log("BUY_NOT_FINAL", client_id=cid, status=o["status"])
+            return f"buy {o['status']}, checking again next step"
         self._done(st, intent, o["status"], Decimal(o["executedQty"]),
                    Decimal(o["cummulativeQuoteQty"]))  # fmt: skip
         if "entry" not in st:
@@ -463,7 +473,7 @@ class Bot:
         except TraderError as e:  # -2013, 429, 5xx, timeout: no final answer
             o = None
             self.log("UNCONFIRMED", order=intent["id"], error=e)
-        if o is not None and o["status"] not in ("NEW", "PARTIALLY_FILLED", "PENDING_NEW"):
+        if o is not None and o["status"] not in NOT_FINAL:
             self._done(st, intent, o["status"], Decimal(o["executedQty"]),
                        Decimal(o.get("cummulativeQuoteQty", "0")))  # fmt: skip
             return
@@ -537,7 +547,8 @@ class Bot:
             self._done(st, intent, "REJECTED", Decimal(0), Decimal(0))
             self.alert(f"Trader: emergency sell of {qty} BTC REJECTED ({err}). Check Binance now.")
             return "sell rejected"
-        self._done(st, intent, o["status"], Decimal(o["executedQty"]), Decimal(0))
+        if o["status"] not in NOT_FINAL:  # LT4-S-2: else it stays pending
+            self._done(st, intent, o["status"], Decimal(o["executedQty"]), Decimal(0))
         self.log("SELL", client_id=cid, qty=qty, status=o["status"],
                  executed=o["executedQty"], reason=reason)  # fmt: skip
         if o["status"] != "FILLED" or Decimal(o["executedQty"]) != qty:  # LT1-S-7
