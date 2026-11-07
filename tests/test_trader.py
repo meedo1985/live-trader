@@ -672,3 +672,26 @@ def test_old_state_keys_are_migrated(tmp_path: Path) -> None:
     assert st["block"] == "equity low"
     assert b.step().startswith("flat; waiting")
     assert "buy" not in kinds(ex)
+
+
+def test_own_open_partial_buy_does_not_stop_protection(tmp_path: Path) -> None:
+    """LT5-S-1: a pending buy still open (PARTIALLY_FILLED) is ours, not foreign:
+    the filled BTC is protected and no second buy is made."""
+    ex = Fake(usdt="40", btc="0.0001")
+    ex.placed["lt-buy-open"] = {"status": "PARTIALLY_FILLED", "executedQty": "0.0001",
+                                "cummulativeQuoteQty": "10"}  # fmt: skip
+    ex.orders = [{"type": "MARKET", "side": "BUY", "orderListId": -1, "clientOrderId": "lt-buy-open",
+                  "origQty": "0.0002", "executedQty": "0.0001"}]  # fmt: skip
+    b = bot(tmp_path, ex)
+    b.save({"pending": [pending("buy", "lt-buy-open")]})
+    assert b.step() == "protected"
+    assert kinds(ex) == ["oco"]
+    assert [p["id"] for p in b.state()["pending"]] == ["lt-buy-open"]
+
+
+def test_unknown_open_buy_id_still_pauses(tmp_path: Path) -> None:
+    """LT5-S-1: only ids the bot is waiting for are exempt."""
+    ex = Fake(btc="0.0001")
+    ex.orders = [{"type": "MARKET", "side": "BUY", "orderListId": -1, "clientOrderId": "lt-buy-other",
+                  "origQty": "0.0002", "executedQty": "0"}]  # fmt: skip
+    assert bot(tmp_path, ex).step().startswith("paused: open orders not placed by this bot")

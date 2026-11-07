@@ -373,7 +373,8 @@ class Bot:
         for p in list(st["pending"]):  # 2: settle what can be settled
             self._settle(st, p)
         orders = classify(self.ex.open_orders())
-        if orders.foreign:  # 3
+        mine = {p["id"] for p in st["pending"]}  # LT5-S-1: our own still-open market order
+        if any(o.get("clientOrderId") not in mine for o in orders.foreign):  # 3
             why = "open orders not placed by this bot"
             self.alert(f"Trader paused: {why}. Check Binance; no action taken.")
             return f"paused: {why}"
