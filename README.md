@@ -47,7 +47,8 @@ money you can afford to lose. Start: about $50.
 - Stops new trades if USDT + BTC falls below 80% of `START_EQUITY`. To start
   again you must lower `START_EQUITY` in the env file and then run
   `trader.py resume` (resume alone halts again at the next step).
-- Testnet unless `MODE=live`.
+- Testnet unless `MODE=live`. Live mode refuses to start without `TELEGRAM_TOKEN`
+  and `TELEGRAM_CHAT` in the env file (no silent real-money bot).
 - **Use a separate sub-account that holds ONLY the bot's USDT and NO BTC.**
   The bot treats every BTC in the account as its own trade (it puts exits on
   it or sells it), and it spends 20% of ALL free USDT. Place no orders on

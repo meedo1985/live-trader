@@ -857,3 +857,11 @@ def test_testnet_cycle_leaves_nothing_behind_on_a_crash(tmp_path: Path, monkeypa
     with pytest.raises(RuntimeError):
         t.testnet_cycle(ex, "testnet", tmp_path, print)  # type: ignore[arg-type]
     assert ex.bal["BTC"] < Decimal("0.00001") and ex.orders == []  # only sub-step fee dust
+
+
+def test_live_mode_refuses_to_run_without_telegram() -> None:
+    env = {"BINANCE_API_KEY": "k", "BINANCE_API_SECRET": "s", "START_EQUITY": "50"}
+    with pytest.raises(t.TraderError, match="TELEGRAM"):
+        t._run(env, "live", print)
+    with pytest.raises(t.TraderError, match="TELEGRAM"):
+        t._run({**env, "TELEGRAM_TOKEN": "x"}, "live", print)

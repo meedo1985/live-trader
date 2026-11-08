@@ -676,6 +676,9 @@ def main() -> int:
 def _run(env: Any, mode: str, alert: Any) -> int:
     if mode not in URLS:
         raise TraderError("MODE must be testnet or live")
+    if mode == "live" and not (env.get("TELEGRAM_TOKEN") and env.get("TELEGRAM_CHAT")):
+        # real money never runs silent: alerts were found unset on 2026-11-08
+        raise TraderError("MODE=live needs TELEGRAM_TOKEN and TELEGRAM_CHAT in the env file")
     os.umask(0o077)  # state and logs readable by the trader user only (LT1-S-10)
     ex = Binance(URLS[mode], env["BINANCE_API_KEY"], env["BINANCE_API_SECRET"])
     home = Path(env.get("TRADER_HOME", Path(__file__).parent))
