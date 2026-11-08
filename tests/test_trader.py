@@ -829,3 +829,31 @@ def test_testnet_cycle_buys_protects_checks_and_flattens(tmp_path: Path) -> None
     assert kinds(ex) == ["buy", "oco", "cancel", "sell"]
     assert ex.orders == [] and not (tmp_path / "state" / "state.json").exists()
     assert alerts and alerts[0].startswith("[testnet-cycle]")
+
+
+def test_unclear_buy_that_did_not_fill_is_not_reported_as_unknown(tmp_path: Path,
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    """LT7-F-1: a final no-fill answer is not an 'unknown outcome' alert."""
+    ex = Fake()
+
+    def expired(quote: Decimal, cid: str) -> dict[str, Any]:
+        ex.placed[cid] = {"status": "EXPIRED", "executedQty": "0", "cummulativeQuoteQty": "0"}
+        raise t.Ambiguous("timeout")
+
+    monkeypatch.setattr(ex, "market_buy", expired)
+    b = bot(tmp_path, ex)
+    assert b.step() == "flat; buy did not fill"
+    assert b.state()["pending"] == [] and b.alerts == []  # type: ignore[attr-defined]
+
+
+def test_testnet_cycle_leaves_nothing_behind_on_a_crash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """LT7-F-4: an error after the buy still cancels and sells."""
+    ex = Fake()
+
+    def boom(*a: Any) -> dict[str, Any]:
+        raise RuntimeError("crash")
+
+    monkeypatch.setattr(ex, "oco_sell", boom)
+    with pytest.raises(RuntimeError):
+        t.testnet_cycle(ex, "testnet", tmp_path, print)  # type: ignore[arg-type]
+    assert ex.bal["BTC"] < Decimal("0.00001") and ex.orders == []  # only sub-step fee dust

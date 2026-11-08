@@ -13,8 +13,9 @@ money you can afford to lose. Start: about $50.
 - Exits are held on Binance (OCO) once placed. **Gap:** between the buy filling
   and the OCO being placed (normally under a second) a crash leaves BTC without
   exits until the next hourly step, which protects it first. If a buy's reply is
-  lost, the bot asks Binance again a few seconds later and protects the fill
-  at once; if Binance still cannot say, or the exits cannot be confirmed, you
+  lost, the bot asks Binance again a few seconds later and normally protects
+  the fill at once (if Binance's balance still lags, it sells or protects next
+  step and stops new trades until `resume`); if Binance still cannot say, or the exits cannot be confirmed, you
   get a Telegram message.
 - Every step, in order: finish an interrupted buy (its id is saved before
   sending and Binance is asked for it); accept only this bot's own OCO as

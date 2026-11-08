@@ -341,6 +341,12 @@ class Bot:
             fh.flush()
             os.fsync(fh.fileno())
         tmp.replace(self.state_file)
+        if hasattr(os, "O_DIRECTORY"):  # make the rename durable too (LT7-F-3); POSIX only
+            fd = os.open(self.state_file.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
 
     def step(self) -> str:
         with single_instance(self.home / "state" / "lock"):
@@ -451,6 +457,8 @@ class Bot:
             self.log("BUY_UNCLEAR", client_id=cid, error=e)
             time.sleep(RECHECK_S)  # LT6-F-3: ask again now, not in an hour
             self._settle(st, intent)
+            if "entry" not in st and intent not in st["pending"]:  # final, nothing filled (LT7-F-1)
+                return "flat; buy did not fill"
             if "entry" not in st:
                 self.alert(f"Trader: buy {cid} outcome unknown. New trades paused; "
                            f"any BTC it bought is protected next step.")  # fmt: skip
@@ -625,21 +633,26 @@ def testnet_cycle(ex: Binance, mode: str, home: Path, alert: Any) -> int:
             return 2
         f = ex.filters()
         price = ex.price()
-        o = ex.market_buy(Decimal("10.00"), f"{BUY_ID}cycle-{uuid.uuid4().hex[:12]}")
-        print(json.dumps({"buy": o["status"], "qty": o["executedQty"], "usdt": o["cummulativeQuoteQty"]}))
-        if o["status"] != "FILLED":
-            return 1
-        with tempfile.TemporaryDirectory() as tmp:  # the real state.json is never touched
-            bot = Bot(ex, Path(tmp), Decimal(1), lambda m: alert(f"[testnet-cycle] {m}"))
-            st = {"pending": [], "entry": str(Decimal(o["cummulativeQuoteQty"]) / Decimal(o["executedQty"]))}
-            result = bot._protect(st, bot._held_after_fill(price, f), f)
-        seen = classify(ex.open_orders())
-        print(json.dumps({"protect": result, "oco_on_binance_qty": str(seen.pair_qty)}))
-        if seen.ours:
-            ex.cancel(seen.ours[0]["clientOrderId"])
-        testnet_flatten(ex, mode)
-        ok = result == "protected" and seen.pair_qty is not None
-        print("CYCLE OK" if ok else "CYCLE FAILED")
+        ok = False
+        try:  # LT7-F-4: whatever fails, leave no OCO and no BTC behind
+            o = ex.market_buy(Decimal("10.00"), f"{BUY_ID}cycle-{uuid.uuid4().hex[:12]}")
+            print(json.dumps({"buy": o["status"], "qty": o["executedQty"], "usdt": o["cummulativeQuoteQty"]}))
+            if o["status"] == "FILLED":
+                with tempfile.TemporaryDirectory() as tmp:  # the real state.json is never touched
+                    bot = Bot(ex, Path(tmp), Decimal(1), lambda m: alert(f"[testnet-cycle] {m}"))
+                    entry = Decimal(o["cummulativeQuoteQty"]) / Decimal(o["executedQty"])
+                    st = {"pending": [], "entry": str(entry)}
+                    result = bot._protect(st, bot._held_after_fill(price, f), f)
+                seen = classify(ex.open_orders())
+                print(json.dumps({"protect": result, "oco_on_binance_qty": str(seen.pair_qty)}))
+                ok = result == "protected" and seen.pair_qty is not None
+        finally:
+            seen = classify(ex.open_orders())
+            if seen.ours:
+                ex.cancel(seen.ours[0]["clientOrderId"])
+                time.sleep(RECHECK_S)  # let Binance unlock the BTC before selling it
+            testnet_flatten(ex, mode)
+            print("CYCLE OK" if ok else "CYCLE FAILED", "- now run: trader.py status")
         return 0 if ok else 1
 
 
