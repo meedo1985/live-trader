@@ -18,3 +18,21 @@ PrivateTmp=true
 # systemd creates /var/lib/live-trader owned by User= (LT2-S-5)
 StateDirectory=live-trader
 StateDirectoryMode=0700
+# a hung step (e.g. DNS, not covered by urlopen's timeout) must not hold the lock forever (LT6-SEC-5)
+TimeoutStartSec=15min
+# cheap hardening, safe for stdlib python3 (LT6-SEC-5)
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+UMask=0077

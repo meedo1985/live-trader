@@ -37,6 +37,7 @@ import hmac
 import json
 import os
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -76,6 +77,7 @@ class Ambiguous(TraderError):
 
 SETTLE_AFTER_S = 3600  # after an hour unconfirmed, the owner is asked to check
 NOT_FINAL = ("NEW", "PARTIALLY_FILLED", "PENDING_NEW")  # the order may still execute
+RECHECK_S = 3  # wait before asking Binance again about a just-sent buy
 
 
 # --- Binance REST (signed requests per the Spot API docs) --------------------
@@ -111,7 +113,9 @@ class Binance:
             text = e.read()[:300]
             if b'"code":-2013' in text:
                 raise UnknownOrder(f"{path}: no such order") from e
-            kind = Ambiguous if e.code >= 500 else TraderError
+            # -1006/-1007: Binance says the execution status is unknown (LT6-BN-1, LT6-F-6)
+            unknown = e.code >= 500 or b'"code":-1006' in text or b'"code":-1007' in text
+            kind = Ambiguous if unknown else TraderError
             raise kind(f"{method} {path}: HTTP {e.code} {text!r}") from e
         except (OSError, ValueError) as e:  # timeout, reset, bad JSON: outcome unknown
             # type only: Python's header check puts a malformed key in its text (AS-2)
@@ -332,7 +336,10 @@ class Bot:
     def save(self, s: dict[str, Any]) -> None:
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.state_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(s))
+        with tmp.open("w", encoding="utf-8") as fh:  # fsync: no empty state after power loss (LT6-F-5)
+            fh.write(json.dumps(s))
+            fh.flush()
+            os.fsync(fh.fileno())
         tmp.replace(self.state_file)
 
     def step(self) -> str:
@@ -442,7 +449,13 @@ class Bot:
             o = self.ex.market_buy(spend, cid)
         except Ambiguous as e:
             self.log("BUY_UNCLEAR", client_id=cid, error=e)
-            return "flat; buy outcome unknown, checking again next step"
+            time.sleep(RECHECK_S)  # LT6-F-3: ask again now, not in an hour
+            self._settle(st, intent)
+            if "entry" not in st:
+                self.alert(f"Trader: buy {cid} outcome unknown. New trades paused; "
+                           f"any BTC it bought is protected next step.")  # fmt: skip
+                return "flat; buy outcome unknown, checking again next step"
+            return self._protect(st, self._held_after_fill(price, f), f)
         except TraderError as e:  # a definite rejection: no order exists
             self._done(st, intent, "REJECTED", Decimal(0), Decimal(0))
             self.log("BUY_REJECTED", client_id=cid, error=e)
@@ -454,8 +467,16 @@ class Bot:
                    Decimal(o["cummulativeQuoteQty"]))  # fmt: skip
         if "entry" not in st:
             return "flat; buy did not fill"
-        held = self.ex.balances().get(f"{BASE}_free", Decimal(0))  # after the BTC fee
-        return self._protect(st, held, f)
+        return self._protect(st, self._held_after_fill(price, f), f)
+
+    def _held_after_fill(self, price: Decimal, f: dict[str, dict[str, Any]]) -> Decimal:
+        """Free BTC after the fill and its fee; read once more if the balance has
+        not caught up with the fill yet (LT6-F-4, LT6-BN-4)."""
+        held = self.ex.balances().get(f"{BASE}_free", Decimal(0))
+        if held * price < min_notional(f):
+            time.sleep(RECHECK_S)
+            held = self.ex.balances().get(f"{BASE}_free", Decimal(0))
+        return held
 
     def _done(self, st: dict[str, Any], intent: dict[str, Any], status: str,
               qty: Decimal, cost: Decimal) -> None:  # fmt: skip
@@ -518,6 +539,8 @@ class Bot:
             self.log("OCO", qty=e.qty, take=e.take, stop=e.stop, entry=entry)
             return "protected"
         if not why:
+            self.alert(f"Trader: exits for {e.qty} BTC unconfirmed after two tries; "
+                       f"checking next step. Look at Binance.")  # LT6-F-3  # fmt: skip
             return "protection outcome unknown, checking next step"
         st["block"] = f"protection failed: {'; '.join(why)}"  # LT3-S-6: no buy/sell loop
         self.save(st)
@@ -568,7 +591,7 @@ def telegram(token: str, chat: str) -> Any:
         data = urllib.parse.urlencode({"chat_id": chat, "text": text}).encode()
         try:
             urllib.request.urlopen(f"https://api.telegram.org/bot{token}/sendMessage", data, timeout=15)
-        except OSError as e:  # an alert failure never blocks trading
+        except Exception as e:  # an alert failure never blocks trading; InvalidURL text holds the token (LT6-SEC-1)
             print(f"telegram failed: {type(e).__name__}", file=sys.stderr)
     return send
 
@@ -588,6 +611,36 @@ def testnet_flatten(ex: Binance, mode: str) -> int:
     print(json.dumps({"sold": o.get("executedQty"), "status": o.get("status"),
                       "usdt": o.get("cummulativeQuoteQty")}))  # fmt: skip
     return 0
+
+
+def testnet_cycle(ex: Binance, mode: str, home: Path, alert: Any) -> int:
+    """Testnet only: one real buy -> OCO through the bot's own protection code,
+    check the OCO on Binance, then cancel and sell. Refused in live mode."""
+    if mode != "testnet":
+        print("refused: testnet-cycle works only with MODE=testnet")
+        return 2
+    with single_instance(home / "state" / "lock"):  # never beside a real step
+        if ex.open_orders():
+            print("refused: open orders exist")
+            return 2
+        f = ex.filters()
+        price = ex.price()
+        o = ex.market_buy(Decimal("10.00"), f"{BUY_ID}cycle-{uuid.uuid4().hex[:12]}")
+        print(json.dumps({"buy": o["status"], "qty": o["executedQty"], "usdt": o["cummulativeQuoteQty"]}))
+        if o["status"] != "FILLED":
+            return 1
+        with tempfile.TemporaryDirectory() as tmp:  # the real state.json is never touched
+            bot = Bot(ex, Path(tmp), Decimal(1), lambda m: alert(f"[testnet-cycle] {m}"))
+            st = {"pending": [], "entry": str(Decimal(o["cummulativeQuoteQty"]) / Decimal(o["executedQty"]))}
+            result = bot._protect(st, bot._held_after_fill(price, f), f)
+        seen = classify(ex.open_orders())
+        print(json.dumps({"protect": result, "oco_on_binance_qty": str(seen.pair_qty)}))
+        if seen.ours:
+            ex.cancel(seen.ours[0]["clientOrderId"])
+        testnet_flatten(ex, mode)
+        ok = result == "protected" and seen.pair_qty is not None
+        print("CYCLE OK" if ok else "CYCLE FAILED")
+        return 0 if ok else 1
 
 
 def main() -> int:
@@ -625,6 +678,8 @@ def _run(env: Any, mode: str, alert: Any) -> int:
         return 0
     if sys.argv[1:] == ["testnet-flatten"]:
         return testnet_flatten(ex, mode)
+    if sys.argv[1:] == ["testnet-cycle"]:
+        return testnet_cycle(ex, mode, home, alert)
     bot = Bot(ex, home, Decimal(env["START_EQUITY"]), alert)
     if sys.argv[1:] == ["resume"]:
         print(bot.resume())

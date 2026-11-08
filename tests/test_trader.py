@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import io
 import sys
 import time
@@ -124,6 +125,11 @@ class Fake:
         return {}
 
 
+@pytest.fixture(autouse=True)
+def _no_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(t, "RECHECK_S", 0)
+
+
 def bot(tmp_path: Path, ex: Fake, start: str = "50") -> t.Bot:
     alerts: list[str] = []
     b = t.Bot(ex, tmp_path, Decimal(start), alerts.append)  # type: ignore[arg-type]
@@ -227,6 +233,8 @@ def test_call_places_params_and_maps_errors(monkeypatch: pytest.MonkeyPatch) -> 
     for error, kind in ((http(400, b'{"code":-1013}'), t.TraderError),
                         (http(400, b'{"code":-2013,"msg":"x"}'), t.UnknownOrder),
                         (http(503, b"busy"), t.Ambiguous),
+                        (http(400, b'{"code":-1007,"msg":"Timeout"}'), t.Ambiguous),  # LT6-BN-1
+                        (http(400, b'{"code":-1006}'), t.Ambiguous),
                         (TimeoutError("slow"), t.Ambiguous)):  # fmt: skip
         outcome[0] = error
         with pytest.raises(kind) as caught:
@@ -419,11 +427,11 @@ def pending(kind: str, oid: str, age: int = 0) -> dict[str, Any]:
     return {"kind": kind, "id": oid, "at": int(time.time()) - age}
 
 
-def test_lost_buy_reply_is_settled_next_step(tmp_path: Path) -> None:
+def test_lost_buy_reply_is_settled_and_protected_at_once(tmp_path: Path) -> None:
+    """LT6-F-3: the buy is asked about again within the step, not an hour later."""
     ex = Fake()
     ex.buy_lost = True
     b = bot(tmp_path, ex)
-    assert b.step() == "flat; buy outcome unknown, checking again next step"
     assert b.step() == "protected"  # Binance shows the fill: entry recorded, protected
     assert kinds(ex) == ["buy", "oco"]
     assert Decimal(b.state()["entry"]) == Decimal("100000")
@@ -435,6 +443,7 @@ def test_ambiguous_buy_not_yet_visible_blocks_new_buys(tmp_path: Path) -> None:
     ex.buy_hidden = True
     b = bot(tmp_path, ex)
     assert b.step() == "flat; buy outcome unknown, checking again next step"
+    assert any("outcome unknown" in a for a in b.alerts)  # type: ignore[attr-defined]  # LT6-F-3
     assert b.step() == "protected"  # its BTC arrived: protected at the current price
     assert len(b.state()["pending"]) == 1  # the buy is still unconfirmed
     ex.hidden.clear()
@@ -757,3 +766,66 @@ def test_malformed_key_never_reaches_the_error_text() -> None:
     with pytest.raises(t.Ambiguous) as err:
         ex.balances()
     assert "SENTINEL-KEY" not in str(err.value)
+
+
+# --- LT6 (final pre-live check) -------------------------------------------------
+
+
+def test_never_visible_oco_alerts_the_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ex = Fake()
+
+    def lost(qty: Decimal, take: Decimal, stop: Decimal, tag: str) -> dict[str, Any]:
+        raise t.Ambiguous("503")
+
+    monkeypatch.setattr(ex, "oco_sell", lost)
+    b = bot(tmp_path, ex)
+    assert b.step() == "protection outcome unknown, checking next step"
+    assert any("unconfirmed after two tries" in a for a in b.alerts)  # type: ignore[attr-defined]
+
+
+def test_lagging_balance_after_fill_is_read_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """LT6-F-4: a balance that has not caught up with the fill is read once more."""
+    ex = Fake()
+    real = ex.balances
+    reads: list[int] = []
+
+    def lagging() -> dict[str, Decimal]:
+        reads.append(1)
+        b = real()
+        return {**b, "BTC_free": Decimal(0)} if len(reads) == 2 else b  # the read right after the fill
+
+    monkeypatch.setattr(ex, "balances", lagging)
+    b = bot(tmp_path, ex)
+    assert b.step() == "protected"
+    assert "block" not in b.state()
+
+
+def test_state_save_survives_reload(tmp_path: Path) -> None:
+    b = bot(tmp_path, Fake())
+    b.save({"pending": [], "entry": "1"})
+    assert b.state() == {"pending": [], "entry": "1"}
+
+
+def test_telegram_failure_never_raises_or_shows_the_token(monkeypatch: pytest.MonkeyPatch,
+                                                          capsys: pytest.CaptureFixture[str]) -> None:
+    def bad(*a: Any, **k: Any) -> None:
+        raise http.client.InvalidURL("bad url https://api.telegram.org/botSECRET x/sendMessage")
+
+    monkeypatch.setattr(t.urllib.request, "urlopen", bad)
+    t.telegram("SECRET x", "1")("hi")  # LT6-SEC-1: a space in the token makes the URL invalid
+    assert "SECRET" not in capsys.readouterr().err
+
+
+def test_testnet_cycle_refuses_live(tmp_path: Path) -> None:
+    ex = Fake()
+    assert t.testnet_cycle(ex, "live", tmp_path, print) == 2  # type: ignore[arg-type]
+    assert ex.calls == []
+
+
+def test_testnet_cycle_buys_protects_checks_and_flattens(tmp_path: Path) -> None:
+    ex = Fake()
+    alerts: list[str] = []
+    assert t.testnet_cycle(ex, "testnet", tmp_path, alerts.append) == 0  # type: ignore[arg-type]
+    assert kinds(ex) == ["buy", "oco", "cancel", "sell"]
+    assert ex.orders == [] and not (tmp_path / "state" / "state.json").exists()
+    assert alerts and alerts[0].startswith("[testnet-cycle]")
