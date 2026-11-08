@@ -718,7 +718,7 @@ def _run(env: Any, mode: str, alert: Any) -> int:
     return 0
 
 
-SUMMARY_HOURS_UTC = (6, 12, 18)  # owner: three "alive" messages a day (08/14/20 his time)
+SUMMARY_HOURS_UTC = (6, 12, 18)  # owner: three "alive" messages a day (UTC; local time shifts with DST)
 
 
 def summary(ex: Binance, mode: str, result: str) -> str:
@@ -727,18 +727,19 @@ def summary(ex: Binance, mode: str, result: str) -> str:
     try:
         bal = ex.balances()
         price = ex.price()
-        ours = classify(ex.open_orders()).ours
+        orders = classify(ex.open_orders())
     except TraderError as e:
         return f"Trader check ({mode}): alive. Last step: {result}. Balances unavailable: {type(e).__name__}"
     usdt, btc = bal.get(QUOTE, Decimal(0)), bal.get(BASE, Decimal(0))
     lines = [f"Trader check ({mode}): alive.", f"Last step: {result}",
-             f"Account: {usdt + btc * price:.2f} USDT ({usdt:.2f} USDT + {btc} BTC); BTC {price:.2f}"]  # fmt: skip
-    legs = {o["type"]: o for o in ours}
-    if "LIMIT_MAKER" in legs and "STOP_LOSS" in legs:
+             f"Account: {usdt + btc * price:.2f} USDT ({usdt:.2f} USDT + {btc:f} BTC); BTC {price:.2f}"]  # fmt: skip
+    dust = Decimal(5)  # shortcut: fixed ~min notional, alert text only; read NOTIONAL if it ever matters
+    if orders.pair_qty is not None and (btc - orders.pair_qty) * price < dust:  # LT9-R-1: complete and covering
+        legs = {o["type"]: o for o in orders.ours}
         lines.append(f"Open trade: take profit {Decimal(legs['LIMIT_MAKER']['price']):.2f}, "
                      f"stop {Decimal(legs['STOP_LOSS']['stopPrice']):.2f}")  # fmt: skip
-    elif btc * price >= 5:  # below ~5 USDT is unsellable dust, not a trade
-        lines.append("WARNING: BTC held without both exit orders. Check Binance.")
+    elif orders.ours or btc * price >= dust:
+        lines.append("WARNING: BTC held without complete exit orders. Check Binance.")
     else:
         lines.append("No open trade.")
     return "\n".join(lines)

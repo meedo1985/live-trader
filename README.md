@@ -41,7 +41,8 @@ money you can afford to lose. Start: about $50.
   the bot cancel its own legs and protect everything held.
 - Three "alive" Telegram messages a day (06, 12, 18 UTC): last step, account
   value, open trade with its take profit and stop, or a WARNING if BTC is held
-  without both exits.
+  without both exits. **No message at 06/12/18 UTC means check the server**
+  (stopped, down, or that step failed: then an error alert came instead).
 - One open trade at most; one process at a time (file lock). systemd creates
   the state folder (`StateDirectory=live-trader`). A log write failure never
   stops protection.

@@ -105,8 +105,8 @@ class Fake:
             raise t.TraderError("HTTP 400 Order would immediately match")
         self.bal["BTC"] -= qty
         self.locked += qty
-        self.orders = [self.leg("LIMIT_MAKER", t.TP_ID + tag, qty),
-                       self.leg("STOP_LOSS", t.SL_ID + tag, qty)]  # fmt: skip
+        self.orders = [{**self.leg("LIMIT_MAKER", t.TP_ID + tag, qty), "price": str(take)},
+                       {**self.leg("STOP_LOSS", t.SL_ID + tag, qty), "stopPrice": str(stop)}]  # as openOrders shows them
         return {}
 
     @staticmethod
@@ -877,6 +877,9 @@ def test_summary_flat_protected_and_unprotected() -> None:
     ex.orders = []
     ex.bal["BTC"] = Decimal("0.0001")
     assert "WARNING" in t.summary(ex, "live", "x")  # type: ignore[arg-type]
+    ex.orders = [Fake.leg("LIMIT_MAKER", t.TP_ID + "a", Decimal("0.0001"))]  # a lone leg (LT9-R-1)
+    assert "WARNING" in t.summary(ex, "live", "x")  # type: ignore[arg-type]
+    ex.orders = []
     ex.bal["BTC"] = Decimal("0.00002")  # 2 USDT of dust
     assert "No open trade." in t.summary(ex, "live", "x")  # type: ignore[arg-type]
 
@@ -889,3 +892,30 @@ def test_summary_never_raises() -> None:
 
     ex.balances = down  # type: ignore[method-assign]
     assert "Balances unavailable: Ambiguous" in t.summary(ex, "live", "x")  # type: ignore[arg-type]
+
+
+def _run_at(hour: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[int, list[str]]:
+    ex = Fake()
+    alerts: list[str] = []
+    monkeypatch.setattr(t, "Binance", lambda *a: ex)
+    monkeypatch.setattr(t.sys, "argv", ["trader.py"])
+    monkeypatch.setattr(t.time, "gmtime", lambda *a: time.struct_time((2026, 11, 8, hour, 2, 0, 6, 312, 0)))
+    env = {"BINANCE_API_KEY": "k", "BINANCE_API_SECRET": "s", "START_EQUITY": "50", "TRADER_HOME": str(tmp_path)}
+    return t._run(env, "testnet", alerts.append), alerts
+
+
+def test_summary_sent_only_at_summary_hours(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """LT9-R-3: the hour gate."""
+    code, alerts = _run_at(12, tmp_path / "a", monkeypatch)
+    assert code == 0 and any(a.startswith("Trader check (testnet): alive.") for a in alerts)
+    code, alerts = _run_at(13, tmp_path / "b", monkeypatch)
+    assert code == 0 and not any("alive" in a for a in alerts)
+
+
+def test_summary_bug_never_fails_a_good_step(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(*a: Any) -> str:
+        raise KeyError("price")
+
+    monkeypatch.setattr(t, "summary", broken)
+    code, alerts = _run_at(6, tmp_path, monkeypatch)
+    assert code == 0 and not any("alive" in a for a in alerts)
