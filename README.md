@@ -39,6 +39,9 @@ money you can afford to lose. Start: about $50.
 - Only this bot's own complete OCO, covering all sellable BTC, counts as
   protection; a partly filled or lone leg, or extra BTC beside the OCO, makes
   the bot cancel its own legs and protect everything held.
+- Three "alive" Telegram messages a day (06, 12, 18 UTC): last step, account
+  value, open trade with its take profit and stop, or a WARNING if BTC is held
+  without both exits.
 - One open trade at most; one process at a time (file lock). systemd creates
   the state folder (`StateDirectory=live-trader`). A log write failure never
   stops protection.

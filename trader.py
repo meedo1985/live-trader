@@ -704,12 +704,44 @@ def _run(env: Any, mode: str, alert: Any) -> int:
         print(bot.clear(sys.argv[2]))
         return 0
     try:
-        print(f"[{mode}] {bot.step()}")
+        result = bot.step()
+        print(f"[{mode}] {result}")
     except TraderError as e:
         alert(f"Trader error ({mode}): {e}")  # before the log (LT2-S-3)
         bot.log("ERROR", error=e)
         return 1
+    if time.gmtime().tm_hour in SUMMARY_HOURS_UTC:
+        try:
+            alert(summary(ex, mode, result))
+        except Exception as e:  # a summary bug never fails a good step
+            print(f"summary failed: {type(e).__name__}", file=sys.stderr)
     return 0
+
+
+SUMMARY_HOURS_UTC = (6, 12, 18)  # owner: three "alive" messages a day (08/14/20 his time)
+
+
+def summary(ex: Binance, mode: str, result: str) -> str:
+    """The thrice-daily "I am alive" message. Never raises: a summary failure
+    must not turn a good step into an error."""
+    try:
+        bal = ex.balances()
+        price = ex.price()
+        ours = classify(ex.open_orders()).ours
+    except TraderError as e:
+        return f"Trader check ({mode}): alive. Last step: {result}. Balances unavailable: {type(e).__name__}"
+    usdt, btc = bal.get(QUOTE, Decimal(0)), bal.get(BASE, Decimal(0))
+    lines = [f"Trader check ({mode}): alive.", f"Last step: {result}",
+             f"Account: {usdt + btc * price:.2f} USDT ({usdt:.2f} USDT + {btc} BTC); BTC {price:.2f}"]  # fmt: skip
+    legs = {o["type"]: o for o in ours}
+    if "LIMIT_MAKER" in legs and "STOP_LOSS" in legs:
+        lines.append(f"Open trade: take profit {Decimal(legs['LIMIT_MAKER']['price']):.2f}, "
+                     f"stop {Decimal(legs['STOP_LOSS']['stopPrice']):.2f}")  # fmt: skip
+    elif btc * price >= 5:  # below ~5 USDT is unsellable dust, not a trade
+        lines.append("WARNING: BTC held without both exit orders. Check Binance.")
+    else:
+        lines.append("No open trade.")
+    return "\n".join(lines)
 
 
 if __name__ == "__main__":

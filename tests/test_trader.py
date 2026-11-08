@@ -865,3 +865,27 @@ def test_live_mode_refuses_to_run_without_telegram() -> None:
         t._run(env, "live", print)
     with pytest.raises(t.TraderError, match="TELEGRAM"):
         t._run({**env, "TELEGRAM_TOKEN": "x"}, "live", print)
+
+
+def test_summary_flat_protected_and_unprotected() -> None:
+    ex = Fake()
+    s = t.summary(ex, "live", "flat; close 1 <= SMA168 2")  # type: ignore[arg-type]
+    assert "alive" in s and "50.00 USDT" in s and "No open trade." in s
+    ex.orders = [{**Fake.leg("LIMIT_MAKER", t.TP_ID + "a", Decimal("0.0001")), "price": "110000"},
+                 {**Fake.leg("STOP_LOSS", t.SL_ID + "a", Decimal("0.0001")), "stopPrice": "95000"}]
+    assert "take profit 110000.00, stop 95000.00" in t.summary(ex, "live", "protected trade open")  # type: ignore[arg-type]
+    ex.orders = []
+    ex.bal["BTC"] = Decimal("0.0001")
+    assert "WARNING" in t.summary(ex, "live", "x")  # type: ignore[arg-type]
+    ex.bal["BTC"] = Decimal("0.00002")  # 2 USDT of dust
+    assert "No open trade." in t.summary(ex, "live", "x")  # type: ignore[arg-type]
+
+
+def test_summary_never_raises() -> None:
+    ex = Fake()
+
+    def down() -> dict[str, Decimal]:
+        raise t.Ambiguous("timeout")
+
+    ex.balances = down  # type: ignore[method-assign]
+    assert "Balances unavailable: Ambiguous" in t.summary(ex, "live", "x")  # type: ignore[arg-type]
