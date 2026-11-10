@@ -28,12 +28,15 @@ Usage: python trader.py            (one hourly step; run it from a timer)
        python trader.py resume     (allow new trades again after a stop)
        python trader.py clear ID   (after checking Binance: forget order ID)
        python trader.py testnet-flatten  (testnet only: sell the pre-filled BTC)
+       python trader.py testnet-cycle    (testnet only: buy -> exits -> cancel -> sell)
+Anything else is refused. Run as the `trader` user, never as root.
 """
 
 from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import sys
@@ -78,6 +81,7 @@ class Ambiguous(TraderError):
 SETTLE_AFTER_S = 3600  # after an hour unconfirmed, the owner is asked to check
 NOT_FINAL = ("NEW", "PARTIALLY_FILLED", "PENDING_NEW")  # the order may still execute
 RECHECK_S = 3  # wait before asking Binance again about a just-sent buy
+GET_TRIES, GET_RETRY_S = 3, 2  # a read that times out or gets a 5xx is asked again (LT10-F-1)
 
 
 # --- Binance REST (signed requests per the Spot API docs) --------------------
@@ -100,7 +104,20 @@ class Binance:
         return body
 
     def _call(self, method: str, path: str, params: dict[str, Any], signed: bool) -> Any:
-        body = self.query(params, signed)
+        """GETs are retried: they change nothing on Binance, and one failed read
+        must not leave a fresh buy without exits for an hour (LT10-F-1).
+        Orders and cancels are never retried here."""
+        tries = GET_TRIES if method == "GET" else 1
+        for n in range(1, tries + 1):
+            try:
+                return self._once(method, path, params, signed)
+            except Ambiguous:
+                if n == tries:
+                    raise
+                time.sleep(GET_RETRY_S)
+
+    def _once(self, method: str, path: str, params: dict[str, Any], signed: bool) -> Any:
+        body = self.query(params, signed)  # fresh timestamp on every try
         url = f"{self.base}{path}" + (f"?{body}" if method == "GET" else "")
         data = None if method == "GET" else body.encode()
         req = urllib.request.Request(url, data=data, method=method)
@@ -110,14 +127,17 @@ class Binance:
             with urllib.request.urlopen(req, timeout=20) as r:
                 return json.loads(r.read())
         except urllib.error.HTTPError as e:
-            text = e.read()[:300]
+            try:
+                text = e.read()[:300]
+            except (OSError, ValueError, http.client.HTTPException) as e2:  # body lost: outcome unknown (LT10-F-2)
+                raise Ambiguous(f"{method} {path}: HTTP {e.code}, body {type(e2).__name__}") from e
             if b'"code":-2013' in text:
                 raise UnknownOrder(f"{path}: no such order") from e
             # -1006/-1007: Binance says the execution status is unknown (LT6-BN-1, LT6-F-6)
             unknown = e.code >= 500 or b'"code":-1006' in text or b'"code":-1007' in text
             kind = Ambiguous if unknown else TraderError
             raise kind(f"{method} {path}: HTTP {e.code} {text!r}") from e
-        except (OSError, ValueError) as e:  # timeout, reset, bad JSON: outcome unknown
+        except (OSError, ValueError, http.client.HTTPException) as e:  # timeout, reset, cut reply: unknown
             # type only: Python's header check puts a malformed key in its text (AS-2)
             raise Ambiguous(f"{method} {path}: {type(e).__name__}") from e
 
@@ -443,7 +463,8 @@ class Bot:
             return f"flat; close {close} <= SMA168 {sma:.2f}; equity {equity:.2f}"
         spend = floor_to(bal.get(f"{QUOTE}_free", Decimal(0)) * FRACTION, "0.01")
         # LT1-S-3: a gate only; the real exits are checked again after the fill
-        guess = exits(price, spend / price * (1 - FEE_MARGIN), f)
+        # whole lots are bought, then the fee: floor first, as the fill will (LT10-F-3)
+        guess = exits(price, floor_to(spend / price, f["LOT_SIZE"]["stepSize"]) * (1 - FEE_MARGIN), f)
         why = problems(guess, f, price, self.ex.avg_price())
         if why:
             return f"flat; a {spend} USDT trade could not be protected: {'; '.join(why)}"
@@ -467,6 +488,7 @@ class Bot:
         except TraderError as e:  # a definite rejection: no order exists
             self._done(st, intent, "REJECTED", Decimal(0), Decimal(0))
             self.log("BUY_REJECTED", client_id=cid, error=e)
+            self.alert(f"Trader: buy rejected by Binance, nothing bought: {e}")  # LT10-F-8: e.g. key lacks Spot
             return "flat; buy rejected"
         if o["status"] in NOT_FINAL:  # LT4-S-2: keep it pending; settled next step
             self.log("BUY_NOT_FINAL", client_id=cid, status=o["status"])
@@ -673,7 +695,18 @@ def main() -> int:
         raise
 
 
+COMMANDS = ([], ["status"], ["testnet-flatten"], ["testnet-cycle"], ["resume"])
+
+
 def _run(env: Any, mode: str, alert: Any) -> int:
+    args = sys.argv[1:]
+    if args not in COMMANDS and not (len(args) == 2 and args[0] == "clear"):
+        # LT10-F-4: a typo must never fall through to a real trading step
+        print("unknown command; use: status | resume | clear ID | testnet-flatten | testnet-cycle", file=sys.stderr)
+        return 2
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        # LT10-F-5: root would leave state.json unreadable for the bot
+        raise TraderError("do not run as root; use: sudo -u trader ... trader.py")
     if mode not in URLS:
         raise TraderError("MODE must be testnet or live")
     if mode == "live" and not (env.get("TELEGRAM_TOKEN") and env.get("TELEGRAM_CHAT")):

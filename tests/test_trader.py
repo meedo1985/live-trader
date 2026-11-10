@@ -485,6 +485,66 @@ def test_rejected_buy_clears_pending_and_stays_flat(tmp_path: Path) -> None:
     b = bot(tmp_path, ex)
     assert b.step() == "flat; buy rejected"
     assert b.state()["pending"] == []
+    assert any("rejected" in a for a in b.alerts)  # type: ignore[attr-defined]  # LT10-F-8
+
+
+def test_gets_are_retried_orders_are_not(monkeypatch: pytest.MonkeyPatch) -> None:
+    """LT10-F-1/F-2: a read that fails once is asked again; a cut reply or an
+    unreadable error body is ambiguous, never a crash; POST is sent once."""
+    monkeypatch.setattr(t, "GET_RETRY_S", 0)
+    sent: list[str] = []
+    fails: list[Exception] = []
+
+    def urlopen(req: Any, timeout: int) -> _Resp:
+        sent.append(req.get_method())
+        if fails:
+            raise fails.pop(0)
+        return _Resp(b'{"ok": 1}')
+
+    monkeypatch.setattr(t.urllib.request, "urlopen", urlopen)
+    ex = t.Binance("https://h", "KEY", "s")
+    fails[:] = [TimeoutError("slow"), http.client.IncompleteRead(b"")]
+    assert ex._call("GET", "/a", {}, True) == {"ok": 1} and sent == ["GET"] * 3
+    sent.clear()
+    fails[:] = [http.client.IncompleteRead(b"")]
+    with pytest.raises(t.Ambiguous):
+        ex._call("POST", "/b", {}, True)
+    assert sent == ["POST"]
+
+    class BadBody(io.BytesIO):
+        def read(self, *a: Any) -> bytes:
+            raise TimeoutError("body")
+
+    fails[:] = [urllib.error.HTTPError("u", 400, "m", {}, BadBody())]  # type: ignore[arg-type]
+    with pytest.raises(t.Ambiguous):
+        ex._call("POST", "/c", {}, True)
+    fails[:] = [TimeoutError("x")] * 3
+    with pytest.raises(t.Ambiguous):
+        ex._call("GET", "/d", {}, False)
+
+
+def test_gate_floors_to_whole_lots_like_the_fill(tmp_path: Path) -> None:
+    """LT10-F-3: 6.50 USDT at 76,000 buys 0.00008 BTC; after fee and rounding the
+    stop leg is ~5.05 USDT, below the 5.25 the exits need, so no buy is sent."""
+    ex = Fake(usdt="32.5", price="76000")
+    b = bot(tmp_path, ex, start="32.5")
+    assert "could not be protected" in b.step()
+    assert ex.calls == []
+
+
+@pytest.mark.parametrize("args", [["stauts"], ["clear"], ["--help"], ["resume", "x"]])
+def test_unknown_command_never_trades(monkeypatch: pytest.MonkeyPatch, args: list[str]) -> None:
+    """LT10-F-4: refused before any env or exchange is touched."""
+    monkeypatch.setattr(sys, "argv", ["trader.py", *args])
+    assert t._run({}, "live", print) == 2
+
+
+def test_root_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """LT10-F-5: run as root, state.json would become unreadable for the bot."""
+    monkeypatch.setattr(sys, "argv", ["trader.py", "resume"])
+    monkeypatch.setattr(t.os, "geteuid", lambda: 0, raising=False)
+    with pytest.raises(t.TraderError, match="root"):
+        t._run({}, "live", print)
 
 
 def test_unresolved_sell_blocks_a_new_buy(tmp_path: Path) -> None:
@@ -859,7 +919,8 @@ def test_testnet_cycle_leaves_nothing_behind_on_a_crash(tmp_path: Path, monkeypa
     assert ex.bal["BTC"] < Decimal("0.00001") and ex.orders == []  # only sub-step fee dust
 
 
-def test_live_mode_refuses_to_run_without_telegram() -> None:
+def test_live_mode_refuses_to_run_without_telegram(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["trader.py"])
     env = {"BINANCE_API_KEY": "k", "BINANCE_API_SECRET": "s", "START_EQUITY": "50"}
     with pytest.raises(t.TraderError, match="TELEGRAM"):
         t._run(env, "live", print)

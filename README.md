@@ -11,8 +11,9 @@ money you can afford to lose. Start: about $50.
 
 ## Safety built in
 - Exits are held on Binance (OCO) once placed. **Gap:** between the buy filling
-  and the OCO being placed (normally under a second) a crash leaves BTC without
-  exits until the next hourly step, which protects it first. If a buy's reply is
+  and the OCO being placed (normally under a second) a crash, or a read that
+  still fails after 3 tries, leaves BTC without exits until the next hourly
+  step, which protects it first. If a buy's reply is
   lost, the bot asks Binance again a few seconds later and normally protects
   the fill at once (if Binance's balance still lags, it sells or protects next
   step and stops new trades until `resume`); if Binance still cannot say, or the exits cannot be confirmed, you
@@ -32,7 +33,8 @@ money you can afford to lose. Start: about $50.
   `trader.py resume`. Any other Binance rejection (4xx, including 429 rate
   limit, which Binance does not execute) counts as "not done"; for exits that
   also means a market sell and a stop until `resume`.
-- Owner commands (on the server, as the `trader` user, with the env file):
+- Owner commands (on the server, as the `trader` user, with the env file; the
+  bot refuses root and any unknown command):
   `trader.py status`, `trader.py resume`, `trader.py clear <id>`. Put
   `TRADER_HOME=/var/lib/live-trader` in the env file so these use the bot's
   real state.
