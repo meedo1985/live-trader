@@ -1291,7 +1291,7 @@ def test_legacy_pending_oco_and_sell_go_through_a_step(tmp_path: Path) -> None:
 
 def test_market_refuses_a_malformed_coin() -> None:
     """MC1-F-4: checked once where a Market is made, never inside protection."""
-    for bad in ("", "btc", "B", "ABCDEFGHIJK", "BTC-X"):
+    for bad in ("", "btc", "B", "ABCDEFGHIJK", "BTC-X", "BTC\n"):  # MC2-F-3: no trailing newline
         with pytest.raises(t.TraderError):
             t.market(bad)
 

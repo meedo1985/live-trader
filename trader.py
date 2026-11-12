@@ -78,7 +78,7 @@ class Market:
     base: str
 
 
-COIN_OK = re.compile(r"^[A-Z0-9]{2,10}$")  # with it, every client id kind fits 36 characters
+COIN_OK = re.compile(r"^[A-Z0-9]{2,10}\Z")  # with it, every client id kind fits 36 characters
 
 
 def market(base: str) -> Market:
@@ -92,7 +92,7 @@ def market(base: str) -> Market:
 BTC = market("BTC")
 
 
-ID_OK = re.compile(r"^[A-Za-z0-9_-]{1,36}$")  # self-imposed: the docs give no limit (S0 record 5.2)
+ID_OK = re.compile(r"^[A-Za-z0-9_-]{1,36}\Z")  # self-imposed: the docs give no limit (S0 record 5.2)
 
 
 def cid(prefix: str, base: str, n_hex: int) -> str:
