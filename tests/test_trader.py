@@ -1134,3 +1134,54 @@ def test_exit_leg_on_another_symbol_is_foreign() -> None:
     legacy_elsewhere = [Fake.leg("LIMIT_MAKER", "lt-tp-abc", qty, symbol="ETHUSDT")]
     assert t.classify(legacy_elsewhere).foreign  # legacy ids were BTCUSDT only
 
+
+
+# --- multi-coin S3: configuration ------------------------------------------------
+
+
+def test_config_default_is_today_btc_only() -> None:
+    assert t.load_config({}) == t.Config(("BTC",), 1)
+    assert t.load_config({"COINS": " ", "MAX_OPEN_TRADES": ""}) == t.Config(("BTC",), 1)
+    assert t.load_config({"COINS": "btc, eth,SOL ,XRP", "MAX_OPEN_TRADES": "3"}) == \
+        t.Config(("BTC", "ETH", "SOL", "XRP"), 3)
+
+
+@pytest.mark.parametrize("env, why", [
+    ({"COINS": "BTC,"}, "not a coin"),
+    ({"COINS": "BTC;ETH"}, "not a coin"),
+    ({"COINS": "BTCUSDT2LONG"}, "not a coin"),
+    ({"COINS": "B"}, "not a coin"),
+    ({"COINS": "BTC,ETH,BTC"}, "twice"),
+    ({"COINS": "BTC,USDC"}, "stablecoin"),
+    ({"COINS": "USDT"}, "stablecoin"),
+    ({"COINS": ",".join(f"C{i:02d}" for i in range(11))}, "1 to 10"),
+    ({"MAX_OPEN_TRADES": "4"}, "MAX_OPEN_TRADES"),
+    ({"MAX_OPEN_TRADES": "0"}, "MAX_OPEN_TRADES"),
+    ({"MAX_OPEN_TRADES": "two"}, "MAX_OPEN_TRADES"),
+    ({"MAX_OPEN_TRADES": "-1"}, "MAX_OPEN_TRADES"),
+])
+def test_config_refuses_doubtful_values(env: dict[str, str], why: str) -> None:
+    with pytest.raises(t.TraderError, match=why):
+        t.load_config(env)
+
+
+def test_held_coin_outside_the_list_is_managed_exit_only() -> None:
+    st = t.migrate({"v": 2, "pos": {"SOLUSDT": {"entry": "1"}},
+                    "pending": [{"kind": "sell", "id": "lt-sell-XRP-a", "at": 1, "symbol": "XRPUSDT"}]})
+    orders = [Fake.leg("LIMIT_MAKER", "lt-tp-ADA-a", Decimal(1), symbol="ADAUSDT"),
+              {"symbol": "DOGEUSDT", "clientOrderId": "web_1"}]  # not ours: not managed
+    assert t.managed(("BTC", "ETH"), st, orders) == {
+        "BTCUSDT": True, "ETHUSDT": True, "ADAUSDT": False, "SOLUSDT": False, "XRPUSDT": False}
+    assert t.managed(("BTC", "SOL"), st, [])["SOLUSDT"] is True  # listed again: may buy again
+
+
+def test_this_version_refuses_more_than_btc(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Until slices S4/S5, a multi-coin env file stops with an alert instead of
+    silently trading BTC only."""
+    monkeypatch.setattr(sys, "argv", ["trader.py"])
+    env = {"BINANCE_API_KEY": "k", "BINANCE_API_SECRET": "s", "START_EQUITY": "50"}
+    for extra in ({"COINS": "BTC,ETH"}, {"MAX_OPEN_TRADES": "2"}, {"COINS": "ETH"}):
+        with pytest.raises(t.TraderError, match="BTC only"):
+            t._run({**env, **extra}, "testnet", print)
+    with pytest.raises(t.TraderError, match="not a coin"):
+        t._run({**env, "COINS": "BTC,"}, "testnet", print)

@@ -99,6 +99,56 @@ def tag_base(client_id: str) -> str:
     return tag.split("-")[0] if "-" in tag else BTC.base
 
 
+# --- configuration (multi-coin S3; S0 record decisions) ----------------------
+
+MAX_COINS = 10
+MAX_OPEN_CEILING = 3  # code ceiling on open trades, whatever the env file says (S0 Q2)
+STABLE = frozenset({"USDT", "USDC", "FDUSD", "TUSD", "DAI", "USDP", "BUSD"})
+COIN_OK = re.compile(r"^[A-Z0-9]{2,10}$")
+
+
+@dataclass(frozen=True)
+class Config:
+    coins: tuple[str, ...]  # bases the bot may BUY, in buy order (S0 Q6)
+    max_open: int
+
+
+def load_config(env: Any) -> Config:
+    """COINS (e.g. "BTC,ETH,SOL,XRP") and MAX_OPEN_TRADES from the env file.
+    Unset means BTC and 1: an env file without these lines behaves exactly as
+    before the multi-coin change. Anything doubtful is refused, never guessed."""
+    raw = env.get("COINS", "").strip()
+    coins = tuple(c.strip().upper() for c in raw.split(",")) if raw else (BTC.base,)
+    if not 1 <= len(coins) <= MAX_COINS:
+        raise TraderError(f"COINS: 1 to {MAX_COINS} coins, got {len(coins)}")
+    bad = [c for c in coins if not COIN_OK.match(c)]
+    if bad:
+        raise TraderError(f"COINS: not a coin name: {bad} (use e.g. COINS=BTC,ETH)")
+    if len(set(coins)) != len(coins):
+        raise TraderError("COINS: a coin is listed twice")
+    stable = [c for c in coins if c in STABLE]
+    if stable:
+        raise TraderError(f"COINS: {stable} is USDT or a stablecoin, not a coin to trade")
+    text = env.get("MAX_OPEN_TRADES", "").strip() or "1"
+    if not text.isdigit() or not 1 <= int(text) <= MAX_OPEN_CEILING:
+        raise TraderError(f"MAX_OPEN_TRADES must be a whole number from 1 to {MAX_OPEN_CEILING}")
+    return Config(coins, int(text))
+
+
+def managed(coins: tuple[str, ...], st: dict[str, Any],
+            orders: list[dict[str, Any]]) -> dict[str, bool]:  # fmt: skip
+    """Every symbol the bot must look after, mapped to whether it may also BUY
+    there. A symbol with a recorded trade, an unconfirmed order or an open
+    order of this bot stays managed after its coin leaves COINS: it is then
+    exit-only (protected, never bought), so no position is ever orphaned."""
+    out = {market(c).symbol: True for c in coins}
+    held = set(st.get("pos", {})) | {p["symbol"] for p in st.get("pending", [])}
+    held |= {o["symbol"] for o in orders if str(o.get("clientOrderId", "")).startswith("lt-")}
+    for sym in sorted(held):
+        out.setdefault(sym, False)
+    return out
+
+
 STATE_V = 2
 
 
@@ -794,6 +844,10 @@ def _run(env: Any, mode: str, alert: Any) -> int:
     if mode == "live" and not (env.get("TELEGRAM_TOKEN") and env.get("TELEGRAM_CHAT")):
         # real money never runs silent: alerts were found unset on 2026-11-08
         raise TraderError("MODE=live needs TELEGRAM_TOKEN and TELEGRAM_CHAT in the env file")
+    cfg = load_config(env)
+    if cfg != Config((BTC.base,), 1):  # removed when several coins are built (plan slices S4, S5)
+        raise TraderError("this version trades BTC only: remove COINS and MAX_OPEN_TRADES "
+                          "from the env file (or set COINS=BTC, MAX_OPEN_TRADES=1)")  # fmt: skip
     os.umask(0o077)  # state and logs readable by the trader user only (LT1-S-10)
     ex = Binance(URLS[mode], env["BINANCE_API_KEY"], env["BINANCE_API_SECRET"])
     home = Path(env.get("TRADER_HOME", Path(__file__).parent))
