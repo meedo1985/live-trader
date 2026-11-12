@@ -39,6 +39,7 @@ import hmac
 import http.client
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -77,6 +78,49 @@ def market(base: str) -> Market:
 
 
 BTC = market("BTC")
+
+
+ID_OK = re.compile(r"^[A-Za-z0-9_-]{1,36}$")  # self-imposed: the docs give no limit (S0 record 5.2)
+
+
+def cid(prefix: str, base: str, n_hex: int) -> str:
+    """A client order id that names its coin, e.g. lt-buy-ETH-<hex>; checked
+    against the 36-character design limit before it is ever sent."""
+    out = f"{prefix}{base}-{uuid.uuid4().hex[:n_hex]}"
+    if not ID_OK.match(out):
+        raise TraderError(f"client order id {out!r} too long or malformed")
+    return out
+
+
+def tag_base(client_id: str) -> str:
+    """The coin an lt-tp-/lt-sl- leg was placed for. Legacy ids from before
+    the multi-coin change (lt-tp-<hex>) were all BTCUSDT."""
+    tag = client_id.split("-", 2)[2]
+    return tag.split("-")[0] if "-" in tag else BTC.base
+
+
+STATE_V = 2
+
+
+def migrate(st: dict[str, Any]) -> dict[str, Any]:
+    """The state file in the current layout (v2), from either layout:
+    v1 (BTC only): {"pending": [...], "entry": "...", "block": "..."}
+    v2: {"v": 2, "pending": [{..., "symbol"}], "pos": {SYMBOL: {"entry"}}, "block"}.
+    v1 was written only for BTCUSDT, so its entry and pending orders are
+    BTCUSDT's. A newer layout is refused, never guessed at."""
+    v = st.get("v", 1)
+    if v == STATE_V:
+        out = dict(st)
+    elif v == 1:
+        out = {k: x for k, x in st.items() if k not in ("entry", "pending")}
+        out["v"] = STATE_V
+        out["pending"] = [{**p, "symbol": p.get("symbol", BTC.symbol)} for p in st.get("pending", [])]
+        out["pos"] = {BTC.symbol: {"entry": st["entry"]}} if "entry" in st else {}
+    else:
+        raise TraderError(f"state file layout {v!r} is not one this code knows; restore state.v1.json")
+    out.setdefault("pending", [])
+    out.setdefault("pos", {})
+    return out
 
 
 def num(x: Decimal) -> str:
@@ -311,7 +355,9 @@ class Orders:
 
 
 def classify(orders: list[dict[str, Any]]) -> Orders:
-    ours = [o for o in orders if str(o.get("clientOrderId", "")).startswith((TP_ID, SL_ID))]
+    # an exit leg is ours only on the symbol its id names (multi-coin S2)
+    ours = [o for o in orders if str(o.get("clientOrderId", "")).startswith((TP_ID, SL_ID))
+            and o.get("symbol") == f"{tag_base(o['clientOrderId'])}{QUOTE}"]  # fmt: skip
     foreign = [o for o in orders if o not in ours]
     complete = (
         len(ours) == 2
@@ -372,20 +418,28 @@ class Bot:
             print(f"log write failed: {e}", file=sys.stderr)
 
     def state(self) -> dict[str, Any]:
-        st = json.loads(self.state_file.read_text()) if self.state_file.exists() else {}
-        st.setdefault("pending", [])
-        return st
+        if not self.state_file.exists():
+            return migrate({"v": STATE_V})
+        text = self.state_file.read_text()
+        raw = json.loads(text)
+        backup = self.state_file.with_name("state.v1.json")
+        if "v" not in raw and not backup.exists():  # the old layout: keep it once, for a rollback
+            self._write(backup, text)
+        return migrate(raw)
 
     def save(self, s: dict[str, Any]) -> None:
-        self.state_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.state_file.with_suffix(".tmp")
+        self._write(self.state_file, json.dumps(s))
+
+    def _write(self, path: Path, text: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
         with tmp.open("w", encoding="utf-8") as fh:  # fsync: no empty state after power loss (LT6-F-5)
-            fh.write(json.dumps(s))
+            fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        tmp.replace(self.state_file)
+        tmp.replace(path)
         if hasattr(os, "O_DIRECTORY"):  # make the rename durable too (LT7-F-3); POSIX only
-            fd = os.open(self.state_file.parent, os.O_RDONLY | os.O_DIRECTORY)
+            fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 os.fsync(fd)
             finally:
@@ -459,8 +513,9 @@ class Bot:
             # a market order fills at once or never, so free coins were not taken
             # by any unconfirmed sell: protecting it is always safe
             return self._protect(st, free, f)
-        if "entry" in st and not orders.ours:  # the last trade has closed
-            self.log("CLOSED", entry=st.pop("entry"), leftover=free)
+        if self.m.symbol in st["pos"] and not orders.ours:  # the last trade has closed
+            self.log("CLOSED", symbol=self.m.symbol, entry=st["pos"].pop(self.m.symbol)["entry"],
+                     leftover=free)  # fmt: skip
             self.save(st)
             self.alert(f"Trader: {self.m.base} trade closed.")
         return self._maybe_enter(st, f, price, bal)  # 6
@@ -491,34 +546,34 @@ class Bot:
         why = problems(guess, f, price, self.ex.avg_price(self.m.symbol))
         if why:
             return f"flat; a {spend} USDT trade could not be protected: {'; '.join(why)}"
-        cid = f"{BUY_ID}{uuid.uuid4().hex[:20]}"
-        intent = {"kind": "buy", "id": cid, "at": int(time.time())}
+        oid = cid(BUY_ID, self.m.base, 16)
+        intent = {"kind": "buy", "id": oid, "at": int(time.time()), "symbol": self.m.symbol}
         st["pending"].append(intent)
         self.save(st)  # written before any money moves (LT1-S-2, S-8)
         try:
-            o = self.ex.market_buy(self.m.symbol, spend, cid)
+            o = self.ex.market_buy(self.m.symbol, spend, oid)
         except Ambiguous as e:
-            self.log("BUY_UNCLEAR", client_id=cid, error=e)
+            self.log("BUY_UNCLEAR", client_id=oid, error=e)
             time.sleep(RECHECK_S)  # LT6-F-3: ask again now, not in an hour
             self._settle(st, intent)
-            if "entry" not in st and intent not in st["pending"]:  # final, nothing filled (LT7-F-1)
+            if self.m.symbol not in st["pos"] and intent not in st["pending"]:  # final, nothing filled (LT7-F-1)
                 return "flat; buy did not fill"
-            if "entry" not in st:
-                self.alert(f"Trader: buy {cid} outcome unknown. New trades paused; "
+            if self.m.symbol not in st["pos"]:
+                self.alert(f"Trader: buy {oid} outcome unknown. New trades paused; "
                            f"any {self.m.base} it bought is protected next step.")  # fmt: skip
                 return "flat; buy outcome unknown, checking again next step"
             return self._protect(st, self._held_after_fill(price, f), f)
         except TraderError as e:  # a definite rejection: no order exists
             self._done(st, intent, "REJECTED", Decimal(0), Decimal(0))
-            self.log("BUY_REJECTED", client_id=cid, error=e)
+            self.log("BUY_REJECTED", client_id=oid, error=e)
             self.alert(f"Trader: buy rejected by Binance, nothing bought: {e}")  # LT10-F-8: e.g. key lacks Spot
             return "flat; buy rejected"
         if o["status"] in NOT_FINAL:  # LT4-S-2: keep it pending; settled next step
-            self.log("BUY_NOT_FINAL", client_id=cid, status=o["status"])
+            self.log("BUY_NOT_FINAL", client_id=oid, status=o["status"])
             return f"buy {o['status']}, checking again next step"
         self._done(st, intent, o["status"], Decimal(o["executedQty"]),
                    Decimal(o["cummulativeQuoteQty"]))  # fmt: skip
-        if "entry" not in st:
+        if self.m.symbol not in st["pos"]:
             return "flat; buy did not fill"
         return self._protect(st, self._held_after_fill(price, f), f)
 
@@ -535,7 +590,7 @@ class Bot:
               qty: Decimal, cost: Decimal) -> None:  # fmt: skip
         st["pending"] = [p for p in st["pending"] if p["id"] != intent["id"]]
         if intent["kind"] == "buy" and qty > 0:
-            st["entry"] = str(cost / qty)
+            st["pos"][intent["symbol"]] = {"entry": str(cost / qty)}
         self.log("SETTLED", order=intent["id"], status=status, executed=qty)
         self.save(st)
 
@@ -544,7 +599,7 @@ class Bot:
         other answer keeps it pending (LT3-S-3, S-4); after an hour the owner
         is asked to check Binance and clear it."""
         try:
-            o = self.ex.get_order(self.m.symbol, intent["id"])
+            o = self.ex.get_order(intent["symbol"], intent["id"])
         except TraderError as e:  # -2013, 429, 5xx, timeout: no final answer
             o = None
             self.log("UNCONFIRMED", order=intent["id"], error=e)
@@ -564,14 +619,18 @@ class Bot:
 
     def _protect(self, st: dict[str, Any], held: Decimal, f: dict[str, dict[str, Any]]) -> str:
         last = self.ex.price(self.m.symbol)
-        entry = Decimal(st["entry"]) if "entry" in st else last
+        pos = st["pos"].get(self.m.symbol)
+        entry = Decimal(pos["entry"]) if pos else last
         e = exits(entry, held, f)
         why = problems(e, f, last, self.ex.avg_price(self.m.symbol))
         for _ in range(2):  # LT3-S-5: one retry after an uncertain placement
             if why:
                 break
-            tag = uuid.uuid4().hex[:16]
-            intent = {"kind": "oco", "id": f"{TP_ID}{tag}", "at": int(time.time())}
+            tag = cid("", self.m.base, 16)  # BASE-<hex>: lt-tp-BASE-<hex>, lt-sl-..., lt-oco-...
+            intent = {"kind": "oco", "id": f"{TP_ID}{tag}", "at": int(time.time()), "symbol": self.m.symbol}
+            for leg in (TP_ID, SL_ID, "lt-oco-"):
+                if not ID_OK.match(leg + tag):
+                    raise TraderError(f"client order id {leg + tag!r} too long or malformed")
             st["pending"].append(intent)
             self.save(st)
             try:
@@ -609,14 +668,14 @@ class Bot:
             self.alert(f"Trader: {held} {self.m.base} unprotected; an earlier sell is unconfirmed. "
                        f"Check Binance now.")  # fmt: skip
             return f"unprotected {self.m.base}; an earlier sell is still unresolved"
-        cid = f"{SELL_ID}{uuid.uuid4().hex[:20]}"
-        intent = {"kind": "sell", "id": cid, "at": int(time.time())}
+        oid = cid(SELL_ID, self.m.base, 16)
+        intent = {"kind": "sell", "id": oid, "at": int(time.time()), "symbol": self.m.symbol}
         st["pending"].append(intent)
         self.save(st)
         try:
-            o = self.ex.market_sell(self.m.symbol, qty, cid)
+            o = self.ex.market_sell(self.m.symbol, qty, oid)
         except Ambiguous as err:
-            self.log("SELL_UNCLEAR", client_id=cid, error=err)
+            self.log("SELL_UNCLEAR", client_id=oid, error=err)
             self.alert(f"Trader: emergency sell of {qty} {self.m.base} unconfirmed ({reason}). "
                        f"Check Binance now.")  # fmt: skip
             return "sell outcome unknown"
@@ -626,7 +685,7 @@ class Bot:
             return "sell rejected"
         if o["status"] not in NOT_FINAL:  # LT4-S-2: else it stays pending
             self._done(st, intent, o["status"], Decimal(o["executedQty"]), Decimal(0))
-        self.log("SELL", client_id=cid, qty=qty, status=o["status"],
+        self.log("SELL", client_id=oid, qty=qty, status=o["status"],
                  executed=o["executedQty"], reason=reason)  # fmt: skip
         if o["status"] != "FILLED" or Decimal(o["executedQty"]) != qty:  # LT1-S-7
             self.alert(f"Trader: emergency sell of {qty} {self.m.base} is {o['status']} "
@@ -660,7 +719,7 @@ def testnet_flatten(ex: Binance, mode: str, m: Market = BTC) -> int:
     if qty <= 0:
         print("nothing to sell")
         return 0
-    o = ex.market_sell(m.symbol, qty, f"{SELL_ID}flatten-{uuid.uuid4().hex[:12]}")
+    o = ex.market_sell(m.symbol, qty, cid(f"{SELL_ID}flatten-", m.base, 8))
     print(json.dumps({"sold": o.get("executedQty"), "status": o.get("status"),
                       "usdt": o.get("cummulativeQuoteQty")}))  # fmt: skip
     return 0
@@ -680,13 +739,13 @@ def testnet_cycle(ex: Binance, mode: str, home: Path, alert: Any, m: Market = BT
         price = ex.price(m.symbol)
         ok = False
         try:  # LT7-F-4: whatever fails, leave no OCO and no coins behind
-            o = ex.market_buy(m.symbol, Decimal("10.00"), f"{BUY_ID}cycle-{uuid.uuid4().hex[:12]}")
+            o = ex.market_buy(m.symbol, Decimal("10.00"), cid(f"{BUY_ID}cycle-", m.base, 12))
             print(json.dumps({"buy": o["status"], "qty": o["executedQty"], "usdt": o["cummulativeQuoteQty"]}))
             if o["status"] == "FILLED":
                 with tempfile.TemporaryDirectory() as tmp:  # the real state.json is never touched
                     bot = Bot(ex, Path(tmp), Decimal(1), lambda x: alert(f"[testnet-cycle] {x}"), m)
                     entry = Decimal(o["cummulativeQuoteQty"]) / Decimal(o["executedQty"])
-                    st = {"pending": [], "entry": str(entry)}
+                    st = migrate({"v": STATE_V, "pos": {m.symbol: {"entry": str(entry)}}})
                     result = bot._protect(st, bot._held_after_fill(price, f), f)
                 seen = classify(ex.open_orders(m.symbol))
                 print(json.dumps({"protect": result, "oco_on_binance_qty": str(seen.pair_qty)}))

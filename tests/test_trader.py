@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import http.client
 import io
+import json
 import sys
 import time
 import urllib.error
@@ -110,13 +111,13 @@ class Fake:
             raise t.TraderError("HTTP 400 Order would immediately match")
         self.bal[self.base] -= qty
         self.locked += qty
-        self.orders = [{**self.leg("LIMIT_MAKER", t.TP_ID + tag, qty), "price": str(take)},
-                       {**self.leg("STOP_LOSS", t.SL_ID + tag, qty), "stopPrice": str(stop)}]  # as openOrders shows them
+        self.orders = [{**self.leg("LIMIT_MAKER", t.TP_ID + tag, qty, symbol=symbol), "price": str(take)},
+                       {**self.leg("STOP_LOSS", t.SL_ID + tag, qty, symbol=symbol), "stopPrice": str(stop)}]  # as openOrders shows them
         return {}
 
     @staticmethod
-    def leg(kind: str, cid: str, qty: Decimal, executed: str = "0") -> dict[str, Any]:
-        return {"type": kind, "side": "SELL", "orderListId": 7, "clientOrderId": cid,
+    def leg(kind: str, cid: str, qty: Decimal, executed: str = "0", symbol: str = "BTCUSDT") -> dict[str, Any]:
+        return {"symbol": symbol, "type": kind, "side": "SELL", "orderListId": 7, "clientOrderId": cid,
                 "origQty": str(qty), "executedQty": executed}  # fmt: skip
 
     def cancel(self, symbol: str, cid: str) -> Any:
@@ -289,7 +290,7 @@ def test_closed_trade_clears_entry(tmp_path: Path) -> None:
     b = bot(tmp_path, ex)
     b.save({"entry": "100000"})
     b.step()
-    assert "entry" not in b.state()
+    assert b.state()["pos"] == {}
 
 
 # --- LT1-S-1, S-7: protection fails -> verified market sell -------------------
@@ -439,7 +440,7 @@ def test_lost_buy_reply_is_settled_and_protected_at_once(tmp_path: Path) -> None
     b = bot(tmp_path, ex)
     assert b.step() == "protected"  # Binance shows the fill: entry recorded, protected
     assert kinds(ex) == ["buy", "oco"]
-    assert Decimal(b.state()["entry"]) == Decimal("100000")
+    assert Decimal(b.state()["pos"]["BTCUSDT"]["entry"]) == Decimal("100000")
     assert b.state()["pending"] == []
 
 
@@ -481,7 +482,7 @@ def test_pending_buy_from_a_crash_is_settled_before_anything_else(tmp_path: Path
     b.save({"pending": [pending("buy", "lt-buy-crashed")]})
     assert b.step() == "protected"
     assert kinds(ex) == ["oco"]
-    assert Decimal(b.state()["entry"]) == Decimal("100000")
+    assert Decimal(b.state()["pos"]["BTCUSDT"]["entry"]) == Decimal("100000")
 
 
 def test_rejected_buy_clears_pending_and_stays_flat(tmp_path: Path) -> None:
@@ -582,7 +583,7 @@ def test_halt_below_80_percent_stays_but_still_protects(tmp_path: Path) -> None:
     ex.bal["USDT"] = Decimal("100")
     assert "new trades stopped" in b.step()
     ex.bal["BTC"] = Decimal("0.0001")
-    b.save({**b.state(), "entry": "100000"})
+    b.save({**b.state(), "pos": {"BTCUSDT": {"entry": "100000"}}})
     assert b.step() == "protected"
     assert kinds(ex) == ["oco"]
 
@@ -867,8 +868,8 @@ def test_lagging_balance_after_fill_is_read_again(tmp_path: Path, monkeypatch: p
 
 def test_state_save_survives_reload(tmp_path: Path) -> None:
     b = bot(tmp_path, Fake())
-    b.save({"pending": [], "entry": "1"})
-    assert b.state() == {"pending": [], "entry": "1"}
+    b.save({"v": 2, "pending": [], "pos": {"BTCUSDT": {"entry": "1"}}})
+    assert b.state() == {"v": 2, "pending": [], "pos": {"BTCUSDT": {"entry": "1"}}}
 
 
 def test_telegram_failure_never_raises_or_shows_the_token(monkeypatch: pytest.MonkeyPatch,
@@ -1026,3 +1027,110 @@ def test_alerts_name_the_coin(tmp_path: Path) -> None:
     assert alerts and " ETH @ " in alerts[0] and "BTC" not in alerts[0]
     s = t.summary(ex, "testnet", "x", t.market("ETH"))  # type: ignore[arg-type]
     assert "ETH); ETH " in s and "Open trade" in s and "BTC" not in s
+
+
+# --- multi-coin S2: state v2, migration, ids with the coin ---------------------
+
+
+def v1_files() -> list[dict[str, Any]]:
+    return [
+        {"pending": []},
+        {"pending": [], "entry": "76100.09"},
+        {"pending": [{"kind": "buy", "id": "lt-buy-abc", "at": 1}]},
+        {"pending": [{"kind": "oco", "id": "lt-tp-abc", "at": 1, "asked": True}], "entry": "1"},
+        {"pending": [{"kind": "sell", "id": "lt-sell-abc", "at": 1}], "entry": "1", "block": "protection failed: x"},
+    ]
+
+
+@pytest.mark.parametrize("old", v1_files())
+def test_migrate_v1_keeps_everything_as_btcusdt(old: dict[str, Any]) -> None:
+    new = t.migrate(old)
+    assert new["v"] == 2
+    assert new["pending"] == [{**p, "symbol": "BTCUSDT"} for p in old["pending"]]
+    assert new["pos"] == ({"BTCUSDT": {"entry": old["entry"]}} if "entry" in old else {})
+    assert new.get("block") == old.get("block")
+    assert "entry" not in new
+    assert t.migrate(new) == new  # idempotent
+    assert t.migrate(json_roundtrip(new)) == new
+
+
+def json_roundtrip(d: dict[str, Any]) -> dict[str, Any]:
+    return json.loads(json.dumps(d))
+
+
+def test_unknown_state_layout_is_refused(tmp_path: Path) -> None:
+    for v in (3, "2", None):
+        with pytest.raises(t.TraderError, match="layout"):
+            t.migrate({"v": v, "pending": []})
+    b = bot(tmp_path, Fake())
+    b.save({"v": 3, "pending": []})
+    with pytest.raises(t.TraderError):
+        b.step()
+
+
+def test_v1_file_is_backed_up_once_then_saved_as_v2(tmp_path: Path) -> None:
+    ex = Fake(usdt="40", btc="0.0001")
+    b = bot(tmp_path, ex, start="40")
+    old = '{"pending": [], "entry": "100000"}'
+    (tmp_path / "state").mkdir()
+    b.state_file.write_text(old)
+    assert b.step() == "protected"
+    backup = tmp_path / "state" / "state.v1.json"
+    assert backup.read_text() == old
+    saved = json.loads(b.state_file.read_text())
+    assert saved["v"] == 2 and saved["pos"] == {"BTCUSDT": {"entry": "100000"}}
+    b.state_file.write_text('{"pending": []}')  # another v1 file never overwrites the first backup
+    b.state()
+    assert backup.read_text() == old
+
+
+def test_legacy_open_trade_survives_the_switch(tmp_path: Path) -> None:
+    """S0 record section 4: the open testnet trade (v1 state, legacy lt-tp-<hex>
+    legs) is still protected after the switch: no cancel, no new OCO."""
+    ex = Fake(usdt="40")
+    qty = Decimal("0.0001")
+    ex.locked = qty
+    ex.orders = [{**Fake.leg("LIMIT_MAKER", "lt-tp-0123456789abcdef", qty), "price": "110000"},
+                 {**Fake.leg("STOP_LOSS", "lt-sl-0123456789abcdef", qty), "stopPrice": "95000"}]
+    b = bot(tmp_path, ex, start="40")
+    (tmp_path / "state").mkdir()
+    b.state_file.write_text('{"pending": [], "entry": "100000"}')
+    assert b.step() == "protected trade open"
+    assert ex.calls == []
+    assert b.state()["pos"] == {"BTCUSDT": {"entry": "100000"}}
+
+
+def test_legacy_pending_buy_is_settled_on_btcusdt(tmp_path: Path) -> None:
+    ex = Fake()
+    b = bot(tmp_path, ex)
+    ex.market_buy("BTCUSDT", Decimal("10.00"), "lt-buy-0123456789abcdef0123")
+    ex.calls.clear()
+    b.save({"pending": [pending("buy", "lt-buy-0123456789abcdef0123")]})  # v1, no symbol
+    assert b.step() == "protected"
+    assert b.state()["pending"] == []
+
+
+def test_new_ids_name_the_coin_and_fit_36_characters(tmp_path: Path) -> None:
+    ex = Fake()
+    b = bot(tmp_path, ex)
+    b.step()
+    ids = [o["clientOrderId"] for o in ex.orders] + list(ex.placed)
+    assert ids and all(i.startswith(("lt-buy-BTC-", "lt-tp-BTC-", "lt-sl-BTC-")) for i in ids), ids
+    for prefix, n in ((t.BUY_ID, 16), (t.SELL_ID, 16), (t.TP_ID, 16), ("lt-oco-", 16),
+                      (t.BUY_ID + "cycle-", 12), (t.SELL_ID + "flatten-", 8)):
+        assert len(t.cid(prefix, "ABCDEFGHIJ", n)) <= 36  # a 10-character coin, the longest allowed
+    with pytest.raises(t.TraderError):
+        t.cid(t.BUY_ID, "ABCDEFGHIJK", 20)
+
+
+def test_exit_leg_on_another_symbol_is_foreign() -> None:
+    qty = Decimal("1")
+    good = [Fake.leg("LIMIT_MAKER", "lt-tp-ETH-ab", qty, symbol="ETHUSDT"),
+            Fake.leg("STOP_LOSS", "lt-sl-ETH-ab", qty, symbol="ETHUSDT")]
+    assert t.classify(good).pair_qty == qty and not t.classify(good).foreign
+    wrong = [Fake.leg("LIMIT_MAKER", "lt-tp-ETH-ab", qty, symbol="SOLUSDT"),
+             Fake.leg("STOP_LOSS", "lt-sl-ETH-ab", qty, symbol="SOLUSDT")]
+    assert t.classify(wrong).ours == [] and len(t.classify(wrong).foreign) == 2
+    legacy_elsewhere = [Fake.leg("LIMIT_MAKER", "lt-tp-abc", qty, symbol="ETHUSDT")]
+    assert t.classify(legacy_elsewhere).foreign  # legacy ids were BTCUSDT only
+
