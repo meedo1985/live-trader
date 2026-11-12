@@ -36,8 +36,9 @@ def candles(closes: list[float], now_ms: int) -> list[list[Any]]:
 
 
 class Fake:
-    def __init__(self, usdt: str = "50", btc: str = "0", price: str = "100000") -> None:
-        self.bal = {"USDT": Decimal(usdt), "BTC": Decimal(btc)}
+    def __init__(self, usdt: str = "50", btc: str = "0", price: str = "100000", base: str = "BTC") -> None:
+        self.base = base  # the one coin this fake trades; `btc` is its starting amount
+        self.bal = {"USDT": Decimal(usdt), base: Decimal(btc)}
         self.locked = Decimal(0)
         self.p = Decimal(price)
         self.orders: list[dict[str, Any]] = []
@@ -48,38 +49,42 @@ class Fake:
         self.buy_fails = self.buy_lost = self.buy_hidden = self.oco_fails = False
         self.sell_partial = self.sell_lost = False
         self.reply_status = ""  # a non-final status in the order reply (LT4-S-2)
+        self.symbols: set[str] = set()  # every symbol the bot asked about
 
-    def filters(self) -> dict[str, Any]:
+    def filters(self, symbol: str) -> dict[str, Any]:
+        self.symbols.add(symbol)
         return FILTERS
 
-    def price(self) -> Decimal:
+    def price(self, symbol: str) -> Decimal:
+        self.symbols.add(symbol)
         return self.p
 
-    def avg_price(self) -> Decimal:
+    def avg_price(self, symbol: str) -> Decimal:
         return self.p
 
     def balances(self) -> dict[str, Decimal]:
-        return {"USDT": self.bal["USDT"], "BTC": self.bal["BTC"] + self.locked,
-                "USDT_free": self.bal["USDT"], "BTC_free": self.bal["BTC"]}  # fmt: skip
+        return {"USDT": self.bal["USDT"], self.base: self.bal[self.base] + self.locked,
+                "USDT_free": self.bal["USDT"], f"{self.base}_free": self.bal[self.base]}  # fmt: skip
 
-    def open_orders(self) -> list[dict[str, Any]]:
+    def open_orders(self, symbol: str) -> list[dict[str, Any]]:
+        self.symbols.add(symbol)
         return self.orders
 
-    def klines(self, limit: int) -> list[list[Any]]:
+    def klines(self, symbol: str, limit: int) -> list[list[Any]]:
         return candles(self.closes, int(time.time() * 1000))
 
-    def get_order(self, cid: str) -> dict[str, Any]:
+    def get_order(self, symbol: str, cid: str) -> dict[str, Any]:
         if cid not in self.placed or cid in self.hidden:
             raise t.UnknownOrder(cid)
         return self.placed[cid]
 
-    def market_buy(self, quote: Decimal, cid: str) -> dict[str, Any]:
+    def market_buy(self, symbol: str, quote: Decimal, cid: str) -> dict[str, Any]:
         self.calls.append(("buy", quote))
         if self.buy_fails:
             raise t.TraderError("HTTP 400 rejected")
         qty = t.floor_to(quote / self.p, "0.00001")
         self.bal["USDT"] -= qty * self.p
-        self.bal["BTC"] += qty * Decimal("0.999")  # 0.1% fee taken in BTC
+        self.bal[self.base] += qty * Decimal("0.999")  # 0.1% fee taken in BTC
         self.placed[cid] = {"status": "FILLED", "executedQty": str(qty),
                             "cummulativeQuoteQty": str(qty * self.p)}  # fmt: skip
         if self.buy_hidden:
@@ -88,10 +93,10 @@ class Fake:
             raise t.Ambiguous("timeout")  # executed, reply lost
         return {**self.placed[cid], "status": self.reply_status or "FILLED"}
 
-    def market_sell(self, qty: Decimal, cid: str) -> dict[str, Any]:
+    def market_sell(self, symbol: str, qty: Decimal, cid: str) -> dict[str, Any]:
         self.calls.append(("sell", qty))
         done = qty / 2 if self.sell_partial else qty
-        self.bal["BTC"] -= done
+        self.bal[self.base] -= done
         self.placed[cid] = {"status": "EXPIRED" if self.sell_partial else "FILLED",
                             "executedQty": str(done)}  # fmt: skip
         if self.sell_lost:
@@ -99,11 +104,11 @@ class Fake:
             raise t.Ambiguous("timeout")
         return {**self.placed[cid], **({"status": self.reply_status} if self.reply_status else {})}
 
-    def oco_sell(self, qty: Decimal, take: Decimal, stop: Decimal, tag: str) -> dict[str, Any]:
+    def oco_sell(self, symbol: str, qty: Decimal, take: Decimal, stop: Decimal, tag: str) -> dict[str, Any]:
         self.calls.append(("oco", qty, take, stop))
         if self.oco_fails:
             raise t.TraderError("HTTP 400 Order would immediately match")
-        self.bal["BTC"] -= qty
+        self.bal[self.base] -= qty
         self.locked += qty
         self.orders = [{**self.leg("LIMIT_MAKER", t.TP_ID + tag, qty), "price": str(take)},
                        {**self.leg("STOP_LOSS", t.SL_ID + tag, qty), "stopPrice": str(stop)}]  # as openOrders shows them
@@ -114,13 +119,13 @@ class Fake:
         return {"type": kind, "side": "SELL", "orderListId": 7, "clientOrderId": cid,
                 "origQty": str(qty), "executedQty": executed}  # fmt: skip
 
-    def cancel(self, cid: str) -> Any:
+    def cancel(self, symbol: str, cid: str) -> Any:
         self.calls.append(("cancel", cid))
         if self.orders:  # Binance cancels the whole list; it locked the quantity once
             o = self.orders[0]
             rest = Decimal(o["origQty"]) - max(Decimal(x["executedQty"]) for x in self.orders)
             self.locked -= rest
-            self.bal["BTC"] += rest
+            self.bal[self.base] += rest
         self.orders = []
         return {}
 
@@ -471,7 +476,7 @@ def test_crash_after_submit_unknown_order_stays_pending_until_owner_clears(tmp_p
 def test_pending_buy_from_a_crash_is_settled_before_anything_else(tmp_path: Path) -> None:
     ex = Fake()
     b = bot(tmp_path, ex)
-    ex.market_buy(Decimal("10.00"), "lt-buy-crashed")  # executed; process then died
+    ex.market_buy("BTCUSDT", Decimal("10.00"), "lt-buy-crashed")  # executed; process then died
     ex.calls.clear()
     b.save({"pending": [pending("buy", "lt-buy-crashed")]})
     assert b.step() == "protected"
@@ -560,7 +565,7 @@ def test_query_errors_do_not_stop_protection(tmp_path: Path, monkeypatch: pytest
     """LT3-S-4: a 429 on the pending-order query still lets BTC be protected."""
     ex = Fake(usdt="40", btc="0.0001")
 
-    def limited(cid: str) -> dict[str, Any]:
+    def limited(symbol: str, cid: str) -> dict[str, Any]:
         raise t.TraderError("HTTP 429 too many requests")
 
     monkeypatch.setattr(ex, "get_order", limited)
@@ -613,11 +618,11 @@ def test_ambiguous_oco_not_visible_is_retried_once(tmp_path: Path, monkeypatch: 
     real = ex.oco_sell
     tries: list[int] = []
 
-    def flaky(qty: Decimal, take: Decimal, stop: Decimal, tag: str) -> dict[str, Any]:
+    def flaky(symbol: str, qty: Decimal, take: Decimal, stop: Decimal, tag: str) -> dict[str, Any]:
         tries.append(1)
         if len(tries) == 1:
             raise t.Ambiguous("503")  # not accepted
-        return real(qty, take, stop, tag)
+        return real(symbol, qty, take, stop, tag)
 
     monkeypatch.setattr(ex, "oco_sell", flaky)
     b = bot(tmp_path, ex)
@@ -630,8 +635,8 @@ def test_ambiguous_oco_that_was_accepted_counts_as_protected(tmp_path: Path, mon
     ex = Fake()
     real = ex.oco_sell
 
-    def accepted_reply_lost(qty: Decimal, take: Decimal, stop: Decimal, tag: str) -> dict[str, Any]:
-        real(qty, take, stop, tag)
+    def accepted_reply_lost(symbol: str, qty: Decimal, take: Decimal, stop: Decimal, tag: str) -> dict[str, Any]:
+        real(symbol, qty, take, stop, tag)
         raise t.Ambiguous("timeout")
 
     monkeypatch.setattr(ex, "oco_sell", accepted_reply_lost)
@@ -648,8 +653,8 @@ def test_cancel_with_lost_reply_still_reprotects(tmp_path: Path, monkeypatch: py
     ex.bal["BTC"] += Decimal("0.0001")
     real = ex.cancel
 
-    def lost(cid: str) -> Any:
-        real(cid)
+    def lost(symbol: str, cid: str) -> Any:
+        real(symbol, cid)
         raise t.Ambiguous("timeout")
 
     monkeypatch.setattr(ex, "cancel", lost)
@@ -725,7 +730,7 @@ def test_non_final_sell_reply_stays_pending(tmp_path: Path) -> None:
     ex = Fake(btc="0.0001")
     ex.reply_status = "PARTIALLY_FILLED"
     b = bot(tmp_path, ex)
-    b._sell_all(b.state(), Decimal("0.0001"), ex.filters(), ex.p, "test")
+    b._sell_all(b.state(), Decimal("0.0001"), ex.filters("BTCUSDT"), ex.p, "test")
     assert [p["kind"] for p in b.state()["pending"]] == ["sell"]
 
 
@@ -834,7 +839,7 @@ def test_malformed_key_never_reaches_the_error_text() -> None:
 def test_never_visible_oco_alerts_the_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ex = Fake()
 
-    def lost(qty: Decimal, take: Decimal, stop: Decimal, tag: str) -> dict[str, Any]:
+    def lost(symbol: str, qty: Decimal, take: Decimal, stop: Decimal, tag: str) -> dict[str, Any]:
         raise t.Ambiguous("503")
 
     monkeypatch.setattr(ex, "oco_sell", lost)
@@ -896,7 +901,7 @@ def test_unclear_buy_that_did_not_fill_is_not_reported_as_unknown(tmp_path: Path
     """LT7-F-1: a final no-fill answer is not an 'unknown outcome' alert."""
     ex = Fake()
 
-    def expired(quote: Decimal, cid: str) -> dict[str, Any]:
+    def expired(symbol: str, quote: Decimal, cid: str) -> dict[str, Any]:
         ex.placed[cid] = {"status": "EXPIRED", "executedQty": "0", "cummulativeQuoteQty": "0"}
         raise t.Ambiguous("timeout")
 
@@ -980,3 +985,44 @@ def test_summary_bug_never_fails_a_good_step(tmp_path: Path, monkeypatch: pytest
     monkeypatch.setattr(t, "summary", broken)
     code, alerts = _run_at(6, tmp_path, monkeypatch)
     assert code == 0 and not any("alive" in a for a in alerts)
+
+
+# --- multi-coin S1: the symbol is passed through, behaviour unchanged ----------
+
+
+def test_num_never_uses_exponent_notation() -> None:
+    """LT10-F-10: steps like "10" turn 20 into 2E+1 with str()."""
+    assert str(t.floor_to(Decimal("25"), "10")) == "2E+1"
+    assert t.num(t.floor_to(Decimal("25"), "10")) == "20"
+    assert t.num(Decimal("0.00001000")) == "0.00001000"
+    assert t.num(Decimal("1E-7")) == "0.0000001"
+
+
+def test_order_params_never_use_exponent_notation(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[dict[str, Any]] = []
+    ex = t.Binance("https://h", "k", "s")
+    monkeypatch.setattr(ex, "_call", lambda m, path, params, signed: sent.append(params) or {})
+    ex.market_sell("XRPUSDT", t.floor_to(Decimal("25"), "10"), "id1")
+    ex.market_buy("XRPUSDT", Decimal("1E+1"), "id2")
+    ex.oco_sell("XRPUSDT", Decimal("2E+1"), Decimal("1E+1"), Decimal("5E-1"), "tag")
+    values = [str(v) for p in sent for v in p.values()]
+    assert not any("E" in v for v in values if v[:1].isdigit()), values
+    assert {p["symbol"] for p in sent} == {"XRPUSDT"}
+
+
+def test_bot_asks_only_about_its_own_symbol(tmp_path: Path) -> None:
+    ex = Fake()
+    b = bot(tmp_path, ex)
+    assert b.step() == "protected"
+    assert ex.symbols == {"BTCUSDT"}
+
+
+def test_alerts_name_the_coin(tmp_path: Path) -> None:
+    ex = Fake(base="ETH")
+    alerts: list[str] = []
+    b = t.Bot(ex, tmp_path, Decimal(50), alerts.append, t.market("ETH"))  # type: ignore[arg-type]
+    assert b.step() == "protected"
+    assert ex.symbols == {"ETHUSDT"}
+    assert alerts and " ETH @ " in alerts[0] and "BTC" not in alerts[0]
+    s = t.summary(ex, "testnet", "x", t.market("ETH"))  # type: ignore[arg-type]
+    assert "ETH); ETH " in s and "Open trade" in s and "BTC" not in s
