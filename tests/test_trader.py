@@ -52,15 +52,20 @@ class Fake:
         self.reply_status = ""  # a non-final status in the order reply (LT4-S-2)
         self.symbols: set[str] = set()  # every symbol the bot asked about
 
-    def filters(self, symbol: str) -> dict[str, Any]:
+    def see(self, symbol: str) -> None:
         self.symbols.add(symbol)
+        assert symbol == f"{self.base}USDT", f"asked about {symbol}, trades {self.base}"
+
+    def filters(self, symbol: str) -> dict[str, Any]:
+        self.see(symbol)
         return FILTERS
 
     def price(self, symbol: str) -> Decimal:
-        self.symbols.add(symbol)
+        self.see(symbol)
         return self.p
 
     def avg_price(self, symbol: str) -> Decimal:
+        self.see(symbol)
         return self.p
 
     def balances(self) -> dict[str, Decimal]:
@@ -68,18 +73,21 @@ class Fake:
                 "USDT_free": self.bal["USDT"], f"{self.base}_free": self.bal[self.base]}  # fmt: skip
 
     def open_orders(self, symbol: str) -> list[dict[str, Any]]:
-        self.symbols.add(symbol)
+        self.see(symbol)
         return self.orders
 
     def klines(self, symbol: str, limit: int) -> list[list[Any]]:
+        self.see(symbol)
         return candles(self.closes, int(time.time() * 1000))
 
     def get_order(self, symbol: str, cid: str) -> dict[str, Any]:
+        self.see(symbol)
         if cid not in self.placed or cid in self.hidden:
             raise t.UnknownOrder(cid)
         return self.placed[cid]
 
     def market_buy(self, symbol: str, quote: Decimal, cid: str) -> dict[str, Any]:
+        self.see(symbol)
         self.calls.append(("buy", quote))
         if self.buy_fails:
             raise t.TraderError("HTTP 400 rejected")
@@ -95,6 +103,7 @@ class Fake:
         return {**self.placed[cid], "status": self.reply_status or "FILLED"}
 
     def market_sell(self, symbol: str, qty: Decimal, cid: str) -> dict[str, Any]:
+        self.see(symbol)
         self.calls.append(("sell", qty))
         done = qty / 2 if self.sell_partial else qty
         self.bal[self.base] -= done
@@ -106,6 +115,7 @@ class Fake:
         return {**self.placed[cid], **({"status": self.reply_status} if self.reply_status else {})}
 
     def oco_sell(self, symbol: str, qty: Decimal, take: Decimal, stop: Decimal, tag: str) -> dict[str, Any]:
+        self.see(symbol)
         self.calls.append(("oco", qty, take, stop))
         if self.oco_fails:
             raise t.TraderError("HTTP 400 Order would immediately match")
@@ -121,6 +131,7 @@ class Fake:
                 "origQty": str(qty), "executedQty": executed}  # fmt: skip
 
     def cancel(self, symbol: str, cid: str) -> Any:
+        self.see(symbol)
         self.calls.append(("cancel", cid))
         if self.orders:  # Binance cancels the whole list; it locked the quantity once
             o = self.orders[0]
@@ -1141,7 +1152,6 @@ def test_exit_leg_on_another_symbol_is_foreign() -> None:
 
 def test_config_default_is_today_btc_only() -> None:
     assert t.load_config({}) == t.Config(("BTC",), 1)
-    assert t.load_config({"COINS": " ", "MAX_OPEN_TRADES": ""}) == t.Config(("BTC",), 1)
     assert t.load_config({"COINS": "btc, eth,SOL ,XRP", "MAX_OPEN_TRADES": "3"}) == \
         t.Config(("BTC", "ETH", "SOL", "XRP"), 3)
 
@@ -1159,6 +1169,12 @@ def test_config_default_is_today_btc_only() -> None:
     ({"MAX_OPEN_TRADES": "0"}, "MAX_OPEN_TRADES"),
     ({"MAX_OPEN_TRADES": "two"}, "MAX_OPEN_TRADES"),
     ({"MAX_OPEN_TRADES": "-1"}, "MAX_OPEN_TRADES"),
+    ({"MAX_OPEN_TRADES": "\u00b2"}, "MAX_OPEN_TRADES"),  # superscript two: isdigit() but not int (MC1-F-6)
+    ({"MAX_OPEN_TRADES": " "}, "empty"),
+    ({"COINS": ""}, "empty"),
+    ({"COINS": "BTCUSDT"}, "pairs"),
+    ({"COINS": "BTC,EUR"}, "stablecoin"),
+    ({"COINS": "PYUSD"}, "stablecoin"),
 ])
 def test_config_refuses_doubtful_values(env: dict[str, str], why: str) -> None:
     with pytest.raises(t.TraderError, match=why):
@@ -1185,3 +1201,97 @@ def test_this_version_refuses_more_than_btc(monkeypatch: pytest.MonkeyPatch) -> 
             t._run({**env, **extra}, "testnet", print)
     with pytest.raises(t.TraderError, match="not a coin"):
         t._run({**env, "COINS": "BTC,"}, "testnet", print)
+
+
+# --- MC1 repairs (Fable review of S1-S3 at 0d2a865) ---------------------------
+
+
+def write_state(b: t.Bot, text: str) -> None:
+    b.state_file.parent.mkdir(parents=True, exist_ok=True)
+    b.state_file.write_text(text)
+
+
+def test_file_is_v2_after_the_first_step_even_when_nothing_changes(tmp_path: Path) -> None:
+    """MC1-F-1: S0 section 4 condition 3 checks the FILE after the first step,
+    with the trade open and protected (a step that saves nothing)."""
+    ex = Fake(usdt="40")
+    qty = Decimal("0.0001")
+    ex.locked = qty
+    ex.orders = [{**Fake.leg("LIMIT_MAKER", "lt-tp-0123456789abcdef", qty), "price": "110000"},
+                 {**Fake.leg("STOP_LOSS", "lt-sl-0123456789abcdef", qty), "stopPrice": "95000"}]
+    b = bot(tmp_path, ex, start="40")
+    old = '{"pending": [], "entry": "100000"}'
+    write_state(b, old)
+    assert b.step() == "protected trade open" and ex.calls == []
+    assert json.loads(b.state_file.read_text()) == {"v": 2, "pending": [], "pos": {"BTCUSDT": {"entry": "100000"}}}
+    assert (tmp_path / "state" / "state.v1.json").read_text() == old
+
+
+def test_owner_commands_on_a_v1_file(tmp_path: Path) -> None:
+    b = bot(tmp_path, Fake())
+    write_state(b, json.dumps({"pending": [pending("sell", "lt-sell-old")], "entry": "1", "block": "x"}))
+    assert b.clear("lt-sell-old") == "cleared lt-sell-old"
+    assert "was: x" in b.resume()
+    saved = json.loads(b.state_file.read_text())
+    assert saved == {"v": 2, "pending": [], "pos": {"BTCUSDT": {"entry": "1"}}}
+
+
+def test_mixed_file_from_older_code_is_healed(tmp_path: Path) -> None:
+    """MC1-F-2: a rollback that did not restore the copy lets the old code
+    write "entry" and symbol-less intents into a v2 file; they are newer
+    than "pos" and are BTCUSDT's, so they win; nothing crashes."""
+    mixed = {"v": 2, "pos": {"BTCUSDT": {"entry": "50000"}, "ETHUSDT": {"entry": "3000"}},
+             "pending": [{"kind": "sell", "id": "lt-sell-old", "at": 1}], "entry": "100000"}
+    st = t.migrate(mixed)
+    assert st["pos"] == {"BTCUSDT": {"entry": "100000"}, "ETHUSDT": {"entry": "3000"}}
+    assert st["pending"][0]["symbol"] == "BTCUSDT" and "entry" not in st
+    ex = Fake(usdt="40", btc="0.0001")
+    b = bot(tmp_path, ex, start="40")
+    write_state(b, json.dumps({**mixed, "pending": []}))
+    assert b.step() == "protected"
+    assert ex.calls[0][2:] == (Decimal("110000.00"), Decimal("95000.00"))  # the newer entry, not 50000
+
+
+def test_a_second_different_old_file_gets_its_own_backup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """MC1-F-3: after a rollback and a second switch, the current old file is
+    copied too, without overwriting the first."""
+    b = bot(tmp_path, Fake())
+    write_state(b, '{"pending": [], "entry": "1"}')
+    b.state()
+    write_state(b, '{"pending": [], "entry": "2"}')
+    monkeypatch.setattr(t.time, "gmtime", lambda *a: time.struct_time((2026, 11, 12, 9, 0, 0, 3, 316, 0)))
+    b.state()
+    assert (tmp_path / "state" / "state.v1.json").read_text() == '{"pending": [], "entry": "1"}'
+    assert (tmp_path / "state" / "state.v1.20261112T090000Z.json").read_text() == '{"pending": [], "entry": "2"}'
+    b.state()  # a v2 file is never copied again
+    assert len(list((tmp_path / "state").glob("state.v1*.json"))) == 2
+
+
+@pytest.mark.parametrize("text", ["[]", "null", '{"v": 3}', '{"v": "2"}'])
+def test_unreadable_state_is_refused_and_not_copied(tmp_path: Path, text: str) -> None:
+    ex = Fake(btc="0.0001")
+    b = bot(tmp_path, ex)
+    write_state(b, text)
+    with pytest.raises(t.TraderError, match="manual copy"):
+        b.step()
+    assert ex.calls == [] and not (tmp_path / "state" / "state.v1.json").exists()
+    assert b.state_file.read_text() == text
+
+
+def test_legacy_pending_oco_and_sell_go_through_a_step(tmp_path: Path) -> None:
+    ex = Fake(usdt="40")
+    b = bot(tmp_path, ex, start="40")
+    ex.placed["lt-tp-0123456789abcdef"] = {"status": "NEW", "executedQty": "0"}
+    ex.placed["lt-sell-0123456789abcdef0123"] = {"status": "FILLED", "executedQty": "0.0001"}
+    write_state(b, json.dumps({"pending": [pending("oco", "lt-tp-0123456789abcdef"),
+                                           pending("sell", "lt-sell-0123456789abcdef0123")]}))
+    b.step()
+    assert b.state()["pending"] == [] and ex.symbols == {"BTCUSDT"}
+
+
+def test_market_refuses_a_malformed_coin() -> None:
+    """MC1-F-4: checked once where a Market is made, never inside protection."""
+    for bad in ("", "btc", "B", "ABCDEFGHIJK", "BTC-X"):
+        with pytest.raises(t.TraderError):
+            t.market(bad)
+

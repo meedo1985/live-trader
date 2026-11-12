@@ -54,6 +54,11 @@ from pathlib import Path
 from typing import Any, Iterator
 
 QUOTE = "USDT"
+
+
+class TraderError(Exception):
+    pass
+
 FRACTION = Decimal("0.20")  # of free USDT per trade
 TAKE_PROFIT = Decimal("1.10")
 STOP = Decimal("0.95")
@@ -73,7 +78,14 @@ class Market:
     base: str
 
 
+COIN_OK = re.compile(r"^[A-Z0-9]{2,10}$")  # with it, every client id kind fits 36 characters
+
+
 def market(base: str) -> Market:
+    """The only way a Market is made: a malformed coin name is refused here,
+    once, so no id check can fail later in the middle of protection (MC1-F-4)."""
+    if not COIN_OK.match(base):
+        raise TraderError(f"not a coin name: {base!r}")
     return Market(f"{base}{QUOTE}", base)
 
 
@@ -103,8 +115,8 @@ def tag_base(client_id: str) -> str:
 
 MAX_COINS = 10
 MAX_OPEN_CEILING = 3  # code ceiling on open trades, whatever the env file says (S0 Q2)
-STABLE = frozenset({"USDT", "USDC", "FDUSD", "TUSD", "DAI", "USDP", "BUSD"})
-COIN_OK = re.compile(r"^[A-Z0-9]{2,10}$")
+STABLE = frozenset({"USDT", "USDC", "FDUSD", "TUSD", "DAI", "USDP", "BUSD", "PYUSD", "USDE",
+                    "USD1", "EUR", "EURI", "AEUR", "TRY", "BRL"})  # stablecoins and fiat (MC1-F-6)
 
 
 @dataclass(frozen=True)
@@ -117,6 +129,8 @@ def load_config(env: Any) -> Config:
     """COINS (e.g. "BTC,ETH,SOL,XRP") and MAX_OPEN_TRADES from the env file.
     Unset means BTC and 1: an env file without these lines behaves exactly as
     before the multi-coin change. Anything doubtful is refused, never guessed."""
+    if "COINS" in env and not env["COINS"].strip():
+        raise TraderError("COINS is empty: remove the line for BTC only, or list coins (MC1-F-6)")
     raw = env.get("COINS", "").strip()
     coins = tuple(c.strip().upper() for c in raw.split(",")) if raw else (BTC.base,)
     if not 1 <= len(coins) <= MAX_COINS:
@@ -129,8 +143,13 @@ def load_config(env: Any) -> Config:
     stable = [c for c in coins if c in STABLE]
     if stable:
         raise TraderError(f"COINS: {stable} is USDT or a stablecoin, not a coin to trade")
-    text = env.get("MAX_OPEN_TRADES", "").strip() or "1"
-    if not text.isdigit() or not 1 <= int(text) <= MAX_OPEN_CEILING:
+    pairs = [c for c in coins if c.endswith(QUOTE)]
+    if pairs:
+        raise TraderError(f"COINS: {pairs} look like pairs; list the coin only (e.g. BTC, not BTCUSDT)")
+    if "MAX_OPEN_TRADES" in env and not env["MAX_OPEN_TRADES"].strip():
+        raise TraderError("MAX_OPEN_TRADES is empty: remove the line for 1, or set 1 to 3")
+    text = env.get("MAX_OPEN_TRADES", "1").strip()
+    if not re.fullmatch(r"[0-9]{1,3}", text) or not 1 <= int(text) <= MAX_OPEN_CEILING:
         raise TraderError(f"MAX_OPEN_TRADES must be a whole number from 1 to {MAX_OPEN_CEILING}")
     return Config(coins, int(text))
 
@@ -158,18 +177,21 @@ def migrate(st: dict[str, Any]) -> dict[str, Any]:
     v2: {"v": 2, "pending": [{..., "symbol"}], "pos": {SYMBOL: {"entry"}}, "block"}.
     v1 was written only for BTCUSDT, so its entry and pending orders are
     BTCUSDT's. A newer layout is refused, never guessed at."""
+    if not isinstance(st, dict):
+        raise TraderError("state file is not a JSON object; check it and restore your manual copy")
     v = st.get("v", 1)
-    if v == STATE_V:
-        out = dict(st)
-    elif v == 1:
-        out = {k: x for k, x in st.items() if k not in ("entry", "pending")}
-        out["v"] = STATE_V
-        out["pending"] = [{**p, "symbol": p.get("symbol", BTC.symbol)} for p in st.get("pending", [])]
-        out["pos"] = {BTC.symbol: {"entry": st["entry"]}} if "entry" in st else {}
-    else:
-        raise TraderError(f"state file layout {v!r} is not one this code knows; restore state.v1.json")
-    out.setdefault("pending", [])
-    out.setdefault("pos", {})
+    if v not in (1, STATE_V):
+        raise TraderError(f"state file layout {v!r} is not one this code knows; "
+                          f"check the file and restore your manual copy")  # fmt: skip
+    # Old (v1) code that runs on a v2 file keeps "v" and "pos" but writes its
+    # own "entry" and symbol-less intents: those are BTCUSDT's and newer than
+    # "pos", so they win whatever "v" says (MC1-F-2).
+    out = {k: x for k, x in st.items() if k != "entry"}
+    out["v"] = STATE_V
+    out["pending"] = [{**p, "symbol": p.get("symbol", BTC.symbol)} for p in st.get("pending", [])]
+    out["pos"] = dict(st.get("pos", {})) if v == STATE_V else {}
+    if "entry" in st:
+        out["pos"][BTC.symbol] = {"entry": st["entry"]}
     return out
 
 
@@ -177,10 +199,6 @@ def num(x: Decimal) -> str:
     """A Decimal as Binance accepts it: never exponent notation (LT10-F-10:
     str(Decimal("2E+1")) is "2E+1", format gives "20")."""
     return format(x, "f")
-
-
-class TraderError(Exception):
-    pass
 
 
 class UnknownOrder(TraderError):
@@ -468,14 +486,30 @@ class Bot:
             print(f"log write failed: {e}", file=sys.stderr)
 
     def state(self) -> dict[str, Any]:
+        """The state, always in the current layout. An older or mixed file is
+        copied aside first, then saved in the new layout at once, so the file
+        on disk is v2 after the first step (MC1-F-1). Every caller holds the
+        step's lock (step, resume, clear)."""
         if not self.state_file.exists():
             return migrate({"v": STATE_V})
         text = self.state_file.read_text()
         raw = json.loads(text)
-        backup = self.state_file.with_name("state.v1.json")
-        if "v" not in raw and not backup.exists():  # the old layout: keep it once, for a rollback
-            self._write(backup, text)
-        return migrate(raw)
+        st = migrate(raw)  # refuses a non-object or unknown file before anything is copied
+        if st != raw:
+            self._backup(text)
+            self.save(st)
+        return st
+
+    def _backup(self, text: str) -> None:
+        """state.v1.json is the first old file seen; a different later one
+        (after a rollback and a second switch) gets its own dated copy, so the
+        file to restore is never overwritten or skipped (MC1-F-3)."""
+        first = self.state_file.with_name("state.v1.json")
+        if not first.exists():
+            self._write(first, text)
+        elif first.read_text() != text:
+            stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            self._write(self.state_file.with_name(f"state.v1.{stamp}.json"), text)
 
     def save(self, s: dict[str, Any]) -> None:
         self._write(self.state_file, json.dumps(s))
@@ -678,9 +712,6 @@ class Bot:
                 break
             tag = cid("", self.m.base, 16)  # BASE-<hex>: lt-tp-BASE-<hex>, lt-sl-..., lt-oco-...
             intent = {"kind": "oco", "id": f"{TP_ID}{tag}", "at": int(time.time()), "symbol": self.m.symbol}
-            for leg in (TP_ID, SL_ID, "lt-oco-"):
-                if not ID_OK.match(leg + tag):
-                    raise TraderError(f"client order id {leg + tag!r} too long or malformed")
             st["pending"].append(intent)
             self.save(st)
             try:
