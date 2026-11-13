@@ -25,6 +25,7 @@ FILTERS = {
     "LOT_SIZE": {"minQty": "0.00001", "maxQty": "9000", "stepSize": "0.00001000"},
     "NOTIONAL": {"minNotional": "5.00000000", "maxNotional": "9000000"},
     "PERCENT_PRICE_BY_SIDE": {"askMultiplierUp": "5", "askMultiplierDown": "0.2"},
+    "SYMBOL": {"status": "TRADING", "ocoAllowed": True},  # the pair's flags, as Binance.filters() adds them
 }
 HOUR = 3_600_000
 
@@ -51,6 +52,7 @@ class Fake:
         self.sell_partial = self.sell_lost = False
         self.reply_status = ""  # a non-final status in the order reply (LT4-S-2)
         self.symbols: set[str] = set()  # every symbol the bot asked about
+        self.status = "TRADING"  # the pair's exchangeInfo status
 
     def see(self, symbol: str) -> None:
         self.symbols.add(symbol)
@@ -58,7 +60,7 @@ class Fake:
 
     def filters(self, symbol: str) -> dict[str, Any]:
         self.see(symbol)
-        return FILTERS
+        return {**FILTERS, "SYMBOL": {**FILTERS["SYMBOL"], "status": self.status}}
 
     def price(self, symbol: str) -> Decimal:
         self.see(symbol)
@@ -72,9 +74,13 @@ class Fake:
         return {"USDT": self.bal["USDT"], self.base: self.bal[self.base] + self.locked,
                 "USDT_free": self.bal["USDT"], f"{self.base}_free": self.bal[self.base]}  # fmt: skip
 
-    def open_orders(self, symbol: str) -> list[dict[str, Any]]:
-        self.see(symbol)
-        return self.orders
+    def open_orders(self, symbol: str | None = None) -> list[dict[str, Any]]:
+        if symbol is not None:
+            self.see(symbol)
+        return [{"symbol": f"{self.base}USDT", **o} for o in self.orders]  # Binance always names it
+
+    def prices(self) -> dict[str, Decimal]:
+        return {f"{self.base}USDT": self.p}
 
     def klines(self, symbol: str, limit: int) -> list[list[Any]]:
         self.see(symbol)
@@ -742,7 +748,7 @@ def test_non_final_sell_reply_stays_pending(tmp_path: Path) -> None:
     ex = Fake(btc="0.0001")
     ex.reply_status = "PARTIALLY_FILLED"
     b = bot(tmp_path, ex)
-    b._sell_all(b.state(), Decimal("0.0001"), ex.filters("BTCUSDT"), ex.p, "test")
+    b._sell_all(b.state(), t.BTC, Decimal("0.0001"), ex.filters("BTCUSDT"), ex.p, "test")
     assert [p["kind"] for p in b.state()["pending"]] == ["sell"]
 
 
@@ -1032,7 +1038,7 @@ def test_bot_asks_only_about_its_own_symbol(tmp_path: Path) -> None:
 def test_alerts_name_the_coin(tmp_path: Path) -> None:
     ex = Fake(base="ETH")
     alerts: list[str] = []
-    b = t.Bot(ex, tmp_path, Decimal(50), alerts.append, t.market("ETH"))  # type: ignore[arg-type]
+    b = t.Bot(ex, tmp_path, Decimal(50), alerts.append, t.Config(("ETH",), 1))  # type: ignore[arg-type]
     assert b.step() == "protected"
     assert ex.symbols == {"ETHUSDT"}
     assert alerts and " ETH @ " in alerts[0] and "BTC" not in alerts[0]
@@ -1245,11 +1251,12 @@ def test_mixed_file_from_older_code_is_healed(tmp_path: Path) -> None:
     st = t.migrate(mixed)
     assert st["pos"] == {"BTCUSDT": {"entry": "100000"}, "ETHUSDT": {"entry": "3000"}}
     assert st["pending"][0]["symbol"] == "BTCUSDT" and "entry" not in st
-    ex = Fake(usdt="40", btc="0.0001")
-    b = bot(tmp_path, ex, start="40")
+    ex = Multi({"BTC": ("0.0001", "100000"), "ETH": ("0", "3000")}, usdt="40")
+    b = mbot(tmp_path, ex, ("BTC",), start="40")
     write_state(b, json.dumps({**mixed, "pending": []}))
     assert b.step() == "protected"
-    assert ex.calls[0][2:] == (Decimal("110000.00"), Decimal("95000.00"))  # the newer entry, not 50000
+    assert ex.c["BTCUSDT"].calls[0][2:] == (Decimal("110000.00"), Decimal("95000.00"))  # the newer entry
+    assert "ETHUSDT" not in b.state()["pos"]  # ETH (exit-only, nothing held): reported closed
 
 
 def test_a_second_different_old_file_gets_its_own_backup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1295,3 +1302,255 @@ def test_market_refuses_a_malformed_coin() -> None:
         with pytest.raises(t.TraderError):
             t.market(bad)
 
+
+
+# --- multi-coin S4: every coin protected on its own, entry only when all flat --
+
+
+class Multi:
+    """Several coins on one account: one Fake per coin, sharing the USDT
+    balance. Per-symbol calls go to that coin's Fake (whose `see` still
+    checks the symbol); each Fake keeps its own call list."""
+
+    def __init__(self, coins: dict[str, tuple[str, str]], usdt: str = "50") -> None:
+        self.bal = {"USDT": Decimal(usdt)}
+        self.c: dict[str, Fake] = {}
+        self.gone: set[str] = set()  # delisted: absent from the all-symbol prices
+        for base, (held, price) in coins.items():
+            f = Fake(usdt, held, price, base)
+            f.bal = self.bal
+            self.bal[base] = Decimal(held)
+            self.c[f"{base}USDT"] = f
+
+    def __getattr__(self, name: str) -> Any:
+        return lambda symbol, *a: getattr(self.c[symbol], name)(symbol, *a)
+
+    def open_orders(self, symbol: str | None = None) -> list[dict[str, Any]]:
+        if symbol is not None:
+            return self.c[symbol].open_orders(symbol)
+        return [o for f in self.c.values() for o in f.open_orders()]
+
+    def prices(self) -> dict[str, Decimal]:
+        return {s: f.p for s, f in self.c.items() if s not in self.gone}
+
+    def balances(self) -> dict[str, Decimal]:
+        out = {"USDT": self.bal["USDT"], "USDT_free": self.bal["USDT"]}
+        for f in self.c.values():
+            out[f.base] = self.bal[f.base] + f.locked
+            out[f"{f.base}_free"] = self.bal[f.base]
+        return out
+
+
+def mbot(tmp_path: Path, ex: Multi, coins: tuple[str, ...], start: str = "50") -> t.Bot:
+    alerts: list[str] = []
+    b = t.Bot(ex, tmp_path, Decimal(start), alerts.append, t.Config(coins, 1))  # type: ignore[arg-type]
+    b.alerts = alerts  # type: ignore[attr-defined]
+    return b
+
+
+def two(btc: str = "0", eth: str = "0", usdt: str = "50") -> Multi:
+    return Multi({"BTC": (btc, "100000"), "ETH": (eth, "2000")}, usdt=usdt)
+
+
+def test_every_unprotected_coin_is_protected_and_nothing_bought(tmp_path: Path) -> None:
+    (tmp_path / "STOP").touch()  # protection ignores STOP
+    ex = two(btc="0.0001", eth="0.005")
+    b = mbot(tmp_path, ex, ("BTC", "ETH"))
+    assert b.step() == "BTCUSDT: protected; ETHUSDT: protected"
+    assert kinds(ex.c["BTCUSDT"]) == ["oco"] and kinds(ex.c["ETHUSDT"]) == ["oco"]
+    assert set(b.state()["pos"]) == {"BTCUSDT", "ETHUSDT"}  # MC1-F-8: adopted coins are marked
+    assert b.step() == "BTCUSDT: protected trade open; ETHUSDT: protected trade open"
+
+
+@pytest.mark.parametrize("err", [t.TraderError("HTTP 400"), t.Ambiguous("timeout"), RuntimeError("bug")])
+def test_one_coins_failure_never_skips_another(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                               err: Exception) -> None:  # fmt: skip
+    ex = two(btc="0.0001", eth="0.005")
+
+    def broken(symbol: str) -> Any:
+        raise err
+
+    monkeypatch.setattr(ex.c["BTCUSDT"], "filters", broken)
+    b = mbot(tmp_path, ex, ("BTC", "ETH"))
+    # a TraderError (Ambiguous too) is collected and reported; any other crash is re-raised as itself
+    with pytest.raises(t.TraderError if isinstance(err, t.TraderError) else type(err)):
+        b.step()
+    assert kinds(ex.c["ETHUSDT"]) == ["oco"]  # ETH protected all the same
+    assert "buy" not in kinds(ex.c["BTCUSDT"]) + kinds(ex.c["ETHUSDT"])
+
+
+def test_foreign_order_on_one_coin_pauses_only_that_coin(tmp_path: Path) -> None:
+    ex = two(btc="0.0001")
+    ex.c["ETHUSDT"].orders = [{"type": "LIMIT", "side": "BUY", "orderListId": -1, "clientOrderId": "web_1",
+                               "origQty": "1", "executedQty": "0"}]  # fmt: skip
+    b = mbot(tmp_path, ex, ("BTC", "ETH"))
+    assert b.step() == f"BTCUSDT: protected; ETHUSDT: {t.PAUSED}"
+    assert kinds(ex.c["ETHUSDT"]) == []
+    assert [a for a in b.alerts if "paused" in a] == [  # type: ignore[attr-defined]
+        "Trader paused: open orders not placed by this bot (ETHUSDT). Check Binance; no action taken there."]
+    assert t.PAUSED in b.step()  # still no buy while it stays
+
+
+def test_order_on_a_symbol_the_bot_cannot_trade_stops_new_trades(tmp_path: Path) -> None:
+    """MC1-F-8 (2): even an lt- order on ETHBTC is never managed: foreign."""
+    ex = two()
+    ex.c["ETHUSDT"].orders = [{"symbol": "ETHBTC", "type": "LIMIT", "side": "SELL", "orderListId": -1,
+                               "clientOrderId": "lt-tp-ETH-x", "origQty": "1", "executedQty": "0"}]  # fmt: skip
+    b = mbot(tmp_path, ex, ("BTC", "ETH"))
+    assert b.step() == f"{t.PAUSED} (ETHBTC)"
+    assert "buy" not in kinds(ex.c["BTCUSDT"]) + kinds(ex.c["ETHUSDT"])
+    assert "ETHBTC" not in t.managed(("BTC",), b.state(), ex.open_orders())
+
+
+def test_unconfirmed_sell_on_one_coin_never_blocks_another_coins_emergency_sell(tmp_path: Path) -> None:
+    """LT2-S-6 is per coin: an unclear ETH sell must not stop the BTC one."""
+    ex = two(btc="0.0001")
+    ex.c["BTCUSDT"].oco_fails = True
+    b = mbot(tmp_path, ex, ("BTC", "ETH"))
+    b.save({"v": 2, "pos": {}, "pending": [{"kind": "sell", "id": "lt-sell-ETH-x", "at": int(time.time()),
+                                            "symbol": "ETHUSDT"}]})  # fmt: skip
+    assert b.step() == "closed at market"
+    assert kinds(ex.c["BTCUSDT"]) == ["oco", "sell"]
+
+
+def test_closed_trade_is_reported_per_coin(tmp_path: Path) -> None:
+    ex = two()
+    ex.c["BTCUSDT"].closes = ex.c["ETHUSDT"].closes = [100000.0] * 170  # no signal: no new buy
+    b = mbot(tmp_path, ex, ("BTC", "ETH"))
+    b.save({"v": 2, "pending": [], "pos": {"ETHUSDT": {"entry": "2000"}}})
+    assert b.step().startswith("flat; BTC close")
+    assert b.alerts == ["Trader: ETH trade closed."]  # type: ignore[attr-defined]
+    assert b.state()["pos"] == {}
+
+
+def test_halt_counts_every_coin(tmp_path: Path) -> None:
+    ex = two(eth="0.002", usdt="37")  # 37 USDT + 4 USDT of ETH (below the minimum: flat) = 41
+    ex.c["BTCUSDT"].closes = ex.c["ETHUSDT"].closes = [100000.0] * 170
+    b = mbot(tmp_path, ex, ("BTC", "ETH"))
+    assert b.step().endswith("equity 41.00") and "block" not in b.state()
+    ex.bal["ETH"] = Decimal(0)  # now 37 < 80% of 50
+    assert b.step().startswith("equity 37")
+
+
+def test_delisted_coin_does_not_fail_the_step(tmp_path: Path) -> None:
+    ex = two()
+    ex.gone.add("BTCUSDT")
+    b = mbot(tmp_path, ex, ("BTC", "ETH"))
+    assert b.step() == "protected"
+    assert kinds(ex.c["ETHUSDT"]) == ["buy", "oco"] and kinds(ex.c["BTCUSDT"]) == []
+
+
+def test_halted_coin_gets_no_orders_but_an_alert(tmp_path: Path) -> None:
+    ex = two(btc="0.0001", eth="0.005")
+    ex.c["BTCUSDT"].status = "BREAK"
+    b = mbot(tmp_path, ex, ("BTC", "ETH"))
+    assert b.step() == "BTCUSDT: BTC not trading now; no orders sent; ETHUSDT: protected"
+    assert kinds(ex.c["BTCUSDT"]) == []
+    assert any("cannot protect 0.0001 BTC" in a for a in b.alerts)  # type: ignore[attr-defined]
+
+
+def test_halted_flat_coin_is_skipped_for_buying(tmp_path: Path) -> None:
+    ex = two()
+    ex.c["BTCUSDT"].status = "BREAK"
+    b = mbot(tmp_path, ex, ("BTC", "ETH"))
+    assert b.step() == "protected"
+    assert kinds(ex.c["ETHUSDT"]) == ["buy", "oco"] and kinds(ex.c["BTCUSDT"]) == []
+
+
+def test_coin_removed_from_the_list_is_protected_never_bought(tmp_path: Path) -> None:
+    ex = two(eth="0.005")
+    b = mbot(tmp_path, ex, ("BTC",))
+    b.save({"v": 2, "pending": [], "pos": {"ETHUSDT": {"entry": "2000"}}})
+    assert b.step() == "protected"
+    assert kinds(ex.c["ETHUSDT"]) == ["oco"] and kinds(ex.c["BTCUSDT"]) == []
+    ex.c["ETHUSDT"].orders = []  # the take profit filled
+    ex.c["ETHUSDT"].locked = Decimal(0)
+    assert b.step() == "protected"  # ETH closed and never bought again; BTC bought
+    assert kinds(ex.c["ETHUSDT"]) == ["oco"] and kinds(ex.c["BTCUSDT"]) == ["buy", "oco"]
+    assert set(b.state()["pos"]) == {"BTCUSDT"}
+
+
+def test_first_listed_coin_with_a_signal_is_bought_one_buy_only(tmp_path: Path) -> None:
+    ex = two()
+    ex.c["BTCUSDT"].closes = [100000.0] * 170  # BTC: no signal
+    b = mbot(tmp_path, ex, ("BTC", "ETH"))
+    assert b.step() == "protected"
+    assert kinds(ex.c["ETHUSDT"]) == ["buy", "oco"] and kinds(ex.c["BTCUSDT"]) == []
+    ex.c["BTCUSDT"].closes = Fake().closes  # BTC signals now, but ETH is open: no second trade (S4)
+    assert b.step() == "protected trade open"
+    assert kinds(ex.c["BTCUSDT"]) == []
+
+
+def test_signal_error_on_one_coin_still_buys_the_next_and_tells_the_owner(tmp_path: Path) -> None:
+    ex = two()
+    ex.c["BTCUSDT"].closes = [1.0] * 10  # too few candles
+    b = mbot(tmp_path, ex, ("BTC", "ETH"))
+    assert b.step() == "protected"
+    assert kinds(ex.c["ETHUSDT"]) == ["buy", "oco"]
+    assert any("skipped: BTC: only" in a for a in b.alerts)  # type: ignore[attr-defined]
+    ex2 = two()
+    ex2.c["BTCUSDT"].closes = ex2.c["ETHUSDT"].closes = [1.0] * 10
+    with pytest.raises(t.TraderError, match="BTC: only.*ETH: only"):  # never silent
+        mbot(tmp_path / "2", ex2, ("BTC", "ETH")).step()
+
+
+def test_cancel_that_leaves_only_dust_starts_no_trade(tmp_path: Path) -> None:
+    """LT10-F-7: after our own cancel leaves dust, no buy in the same step."""
+    ex = Fake(usdt="40")
+    ex.orders = [Fake.leg("LIMIT_MAKER", "lt-tp-a", Decimal("0.0002"), executed="0.00019")]
+    ex.locked = Decimal("0.00001")
+    b = bot(tmp_path, ex, start="40")
+    b.save({"v": 2, "pending": [], "pos": {"BTCUSDT": {"entry": "100000"}}})
+    assert b.step().startswith("OCO cancelled, 0.00001 BTC left")
+    assert kinds(ex) == ["cancel"]
+    assert b.step() == "protected"  # next step: reported closed, then a normal new trade
+    assert kinds(ex) == ["cancel", "buy", "oco"]
+    assert any("trade closed" in a for a in b.alerts)  # type: ignore[attr-defined]
+
+
+def test_new_reads_send_the_right_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[tuple[str, dict[str, Any]]] = []
+    answers = {"/api/v3/ticker/price": [{"symbol": "BTCUSDT", "price": "1.5"}], "/api/v3/openOrders": [],
+               "/api/v3/exchangeInfo": {"symbols": [{"status": "BREAK", "ocoAllowed": True,
+                                                     "filters": [{"filterType": "LOT_SIZE"}]}]}}  # fmt: skip
+
+    def call(method: str, path: str, params: dict[str, Any], signed: bool) -> Any:
+        sent.append((path, params))
+        return answers[path]
+
+    ex = t.Binance("x", "k", "s")
+    monkeypatch.setattr(ex, "_call", call)
+    assert ex.prices() == {"BTCUSDT": Decimal("1.5")} and sent[-1] == ("/api/v3/ticker/price", {})
+    ex.open_orders()
+    assert sent[-1] == ("/api/v3/openOrders", {})
+    ex.open_orders("ETHUSDT")
+    assert sent[-1] == ("/api/v3/openOrders", {"symbol": "ETHUSDT"})
+    f = ex.filters("SOLUSDT")
+    assert sent[-1] == ("/api/v3/exchangeInfo", {"symbol": "SOLUSDT"})
+    assert not t.tradable(f) and f["SYMBOL"] == {"status": "BREAK", "ocoAllowed": True}
+    assert not t.can_buy({**f, "SYMBOL": {"status": "TRADING", "ocoAllowed": False}})
+
+
+def test_backup_is_not_repeated_while_the_save_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """MC2-F-2."""
+    b = bot(tmp_path, Fake())
+    write_state(b, '{"pending": [], "entry": "1"}')
+    b.state()
+    write_state(b, '{"pending": [], "entry": "2"}')
+
+    def fail(s: dict[str, Any]) -> None:
+        raise OSError("read-only")
+
+    monkeypatch.setattr(b, "save", fail)
+    for minute in range(3):
+        stamp = time.struct_time((2026, 11, 13, 9, minute, 0, 4, 317, 0))
+        monkeypatch.setattr(t.time, "gmtime", lambda *a, s=stamp: s)
+        with pytest.raises(OSError):
+            b.state()
+    assert len(list((tmp_path / "state").glob("state.v1*.json"))) == 2
+
+
+def test_json_true_is_not_layout_1() -> None:
+    """MC2-F-3."""
+    with pytest.raises(t.TraderError, match="layout"):
+        t.migrate({"v": True, "pos": {"BTCUSDT": {"entry": "1"}}})

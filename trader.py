@@ -13,11 +13,15 @@ Every step, in this order (Sol review LT1-S-1..8):
 1. one process at a time (file lock);
 2. finish an interrupted buy: its client order id is saved BEFORE the order
    is sent, and Binance is asked for that order if the reply was lost;
-3. open orders: only this bot's own two OCO legs count as protection;
-   any other order stops the bot (no action, alert);
-4. BTC without exits is protected now, whatever STOP or the halt say; if
-   valid exits cannot be placed it is sold at market and the sale verified;
-5. only then may a NEW trade start: not with a STOP file, not when halted,
+3. open orders (all symbols, read once): only this bot's own two OCO legs
+   count as protection; any other order on a coin stops action on that coin
+   (alert), and stops new trades everywhere;
+4. for each coin on its own (COINS plus any coin the bot still holds): coins
+   without exits are protected now, whatever STOP or the halt say; if valid
+   exits cannot be placed they are sold at market and the sale verified; one
+   coin's error never skips another coin's protection;
+5. only then, and only when every coin is flat, may a NEW trade start on the
+   first listed coin with a signal: not with a STOP file, not when halted,
    not below 80% of START_EQUITY, and only if the exits it would need pass
    Binance's filters after fees and rounding.
 
@@ -162,10 +166,27 @@ def managed(coins: tuple[str, ...], st: dict[str, Any],
     exit-only (protected, never bought), so no position is ever orphaned."""
     out = {market(c).symbol: True for c in coins}
     held = set(st.get("pos", {})) | {p["symbol"] for p in st.get("pending", [])}
-    held |= {o["symbol"] for o in orders if str(o.get("clientOrderId", "")).startswith("lt-")}
-    for sym in sorted(held):
-        out.setdefault(sym, False)
+    held |= {o.get("symbol") for o in orders if str(o.get("clientOrderId", "")).startswith("lt-")}
+    for sym in sorted(str(s) for s in held):
+        if pair(sym):  # e.g. ETHBTC is never ours: its orders stay foreign (MC1-F-8)
+            out.setdefault(sym, False)
     return out
+
+
+def pair(symbol: str) -> Market | None:
+    """The Market of a USDT pair the bot could trade; None for any other symbol."""
+    base = symbol[: -len(QUOTE)]
+    return market(base) if symbol.endswith(QUOTE) and COIN_OK.match(base) else None
+
+
+def tradable(f: dict[str, dict[str, Any]]) -> bool:
+    """Binance takes orders on this pair now (not halted, not in a break)."""
+    return f.get("SYMBOL", {}).get("status") == "TRADING"
+
+
+def can_buy(f: dict[str, dict[str, Any]]) -> bool:
+    """A new trade needs its OCO exits to be allowed too."""
+    return tradable(f) and f["SYMBOL"].get("ocoAllowed") is True
 
 
 STATE_V = 2
@@ -180,7 +201,7 @@ def migrate(st: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(st, dict):
         raise TraderError("state file is not a JSON object; check it and restore your manual copy")
     v = st.get("v", 1)
-    if v not in (1, STATE_V):
+    if type(v) is not int or v not in (1, STATE_V):  # JSON true is not 1 (MC2-F-3)
         raise TraderError(f"state file layout {v!r} is not one this code knows; "
                           f"check the file and restore your manual copy")  # fmt: skip
     # Old (v1) code that runs on a v2 file keeps "v" and "pos" but writes its
@@ -211,6 +232,7 @@ class Ambiguous(TraderError):
     "the execution status is unknown")."""
 
 
+PAUSED = "paused: open orders not placed by this bot"
 SETTLE_AFTER_S = 3600  # after an hour unconfirmed, the owner is asked to check
 NOT_FINAL = ("NEW", "PARTIALLY_FILLED", "PENDING_NEW")  # the order may still execute
 RECHECK_S = 3  # wait before asking Binance again about a just-sent buy
@@ -279,11 +301,19 @@ class Binance:
                           {"symbol": symbol, "interval": "1h", "limit": limit}, False)  # fmt: skip
 
     def filters(self, symbol: str) -> dict[str, dict[str, Any]]:
-        info = self._call("GET", "/api/v3/exchangeInfo", {"symbol": symbol}, False)
-        return {f["filterType"]: f for f in info["symbols"][0]["filters"]}
+        y = self._call("GET", "/api/v3/exchangeInfo", {"symbol": symbol}, False)["symbols"][0]
+        out = {f["filterType"]: f for f in y["filters"]}
+        # not a Binance filter: the pair's own flags, read by tradable() and can_buy()
+        out["SYMBOL"] = {"status": y.get("status"), "ocoAllowed": y.get("ocoAllowed")}
+        return out
 
     def price(self, symbol: str) -> Decimal:
         return Decimal(self._call("GET", "/api/v3/ticker/price", {"symbol": symbol}, False)["price"])
+
+    def prices(self) -> dict[str, Decimal]:
+        """Last price of every symbol (weight 4): a delisted one is absent
+        instead of failing the whole call (S0 record 5.2)."""
+        return {p["symbol"]: Decimal(p["price"]) for p in self._call("GET", "/api/v3/ticker/price", {}, False)}
 
     def avg_price(self, symbol: str) -> Decimal:
         """The weighted average price the PERCENT_PRICE filters use."""
@@ -302,8 +332,10 @@ class Binance:
             out[f"{b['asset']}_free"] = Decimal(b["free"])
         return out
 
-    def open_orders(self, symbol: str) -> list[dict[str, Any]]:
-        return self._call("GET", "/api/v3/openOrders", {"symbol": symbol}, True)
+    def open_orders(self, symbol: str | None = None) -> list[dict[str, Any]]:
+        """One symbol's open orders, or every symbol's (weight 80): the step reads
+        all, so an order on a coin the bot does not trade is seen too."""
+        return self._call("GET", "/api/v3/openOrders", {"symbol": symbol} if symbol else {}, True)
 
     def get_order(self, symbol: str, client_id: str) -> dict[str, Any]:
         return self._call("GET", "/api/v3/order",
@@ -466,10 +498,10 @@ class Bot:
     Binance confirms the outcome or the owner clears it (LT3-S-2..6)."""
 
     def __init__(self, ex: Binance, home: Path, start_equity: Decimal, alert: Any,
-                 m: Market = BTC) -> None:  # fmt: skip
+                 cfg: Config = Config((BTC.base,), 1)) -> None:  # fmt: skip
         if start_equity <= 0:
             raise TraderError("START_EQUITY must be positive (LT1-S-12)")
-        self.ex, self.home, self.start, self.alert, self.m = ex, home, start_equity, alert, m
+        self.ex, self.home, self.start, self.alert, self.cfg = ex, home, start_equity, alert, cfg
         self.state_file = home / "state" / "state.json"
         self.log_file = home / "logs" / "trades.jsonl"
 
@@ -505,9 +537,11 @@ class Bot:
         (after a rollback and a second switch) gets its own dated copy, so the
         file to restore is never overwritten or skipped (MC1-F-3)."""
         first = self.state_file.with_name("state.v1.json")
+        if any(p.read_text() == text for p in self.state_file.parent.glob("state.v1*.json")):
+            return  # already copied: a save that keeps failing must not copy it every hour (MC2-F-2)
         if not first.exists():
             self._write(first, text)
-        elif first.read_text() != text:
+        else:
             stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
             self._write(self.state_file.with_name(f"state.v1.{stamp}.json"), text)
 
@@ -563,19 +597,64 @@ class Bot:
 
     def _step(self) -> str:
         st = self.state()
-        f = self.ex.filters(self.m.symbol)
         for p in list(st["pending"]):  # 2: settle what can be settled
             self._settle(st, p)
-        orders = classify(self.ex.open_orders(self.m.symbol))
-        mine = {p["id"] for p in st["pending"]}  # LT5-S-1: our own still-open market order
-        if any(o.get("clientOrderId") not in mine for o in orders.foreign):  # 3
-            why = "open orders not placed by this bot"
-            self.alert(f"Trader paused: {why}. Check Binance; no action taken.")
-            return f"paused: {why}"
-        price = self.ex.price(self.m.symbol)
+        every = self.ex.open_orders()  # all symbols: an order on a coin not traded is seen too
+        prices = self.ex.prices()
         bal = self.ex.balances()
-        free = bal.get(f"{self.m.base}_free", Decimal(0))
+        syms = managed(self.cfg.coins, st, every)
+        mine = {p["id"] for p in st["pending"]}  # LT5-S-1: our own still-open market order
+        out: dict[str, str | None] = {}
+        fs: dict[str, dict[str, dict[str, Any]]] = {}
+        errors: list[str] = []
+        crash: Exception | None = None
+        for m in filter(None, map(pair, syms)):  # 3-5 per coin: one coin's failure never skips another
+            try:
+                fs[m.symbol] = self.ex.filters(m.symbol)
+                out[m.symbol] = self._guard(st, m, fs[m.symbol], [o for o in every if o.get("symbol") == m.symbol],
+                                            prices.get(m.symbol), bal, mine)  # fmt: skip
+            except TraderError as e:
+                errors.append(f"{m.base}: {e}")
+            except Exception as e:  # a bug: the other coins are still protected, then the crash alert (AS-1)
+                crash = crash or e
+        strays = sorted({str(o.get("symbol")) for o in every
+                         if o.get("symbol") not in syms and o.get("clientOrderId") not in mine})  # fmt: skip
+        paused = [s for s, r in out.items() if r == PAUSED] + strays
+        if paused:  # one alert for all; those symbols get no action, the others are protected
+            self.alert(f"Trader paused: open orders not placed by this bot ({', '.join(paused)}). "
+                       f"Check Binance; no action taken there.")  # fmt: skip
+        if crash:
+            raise crash
+        if errors:
+            raise TraderError("; ".join(errors))
+        busy = {s: r for s, r in out.items() if r is not None}
+        if strays:
+            busy["other"] = f"{PAUSED} ({', '.join(strays)})"
+        if not busy:  # 6: a new trade only when every coin is flat (multi-coin S4)
+            return self._maybe_enter(st, fs, prices, bal)
+        if len(busy) == 1:
+            return next(iter(busy.values()))
+        return "; ".join(f"{s}: {r}" for s, r in busy.items())
+
+    def _guard(self, st: dict[str, Any], m: Market, f: dict[str, dict[str, Any]],
+               raw: list[dict[str, Any]], price: Decimal | None, bal: dict[str, Decimal],
+               mine: set[str]) -> str | None:  # fmt: skip
+        """Steps 3-5 for one coin, whatever STOP, the halt or `block` say. None
+        means flat (no trade, nothing to do): a new trade may start."""
+        orders = classify(raw)
+        if any(o.get("clientOrderId") not in mine for o in orders.foreign):  # 3
+            return PAUSED
+        free = bal.get(f"{m.base}_free", Decimal(0))
+        if price is None or not tradable(f):  # halted or delisted: Binance would refuse any order
+            total = bal.get(m.base, Decimal(0))
+            if not orders.ours and (total * price < min_notional(f) if price else total == 0):
+                return None  # nothing held here; this coin is simply not bought
+            if orders.pair_qty is not None:
+                return f"{m.base} not trading now; protected trade open"
+            self.alert(f"Trader cannot protect {total} {m.base} now: {m.symbol} is not trading. Check Binance.")
+            return f"{m.base} not trading now; no orders sent"
         step_size = Decimal(f["LOT_SIZE"]["stepSize"]).normalize()
+        cancelled = False
         if orders.ours:  # 4: is the bot's OCO complete and covering everything?
             covered = orders.pair_qty or Decimal(0)
             extra = floor_to(free, str(step_size))
@@ -583,36 +662,41 @@ class Bot:
             if orders.pair_qty is not None and not (extra > 0 and whole):
                 return "protected trade open"
             why = ("incomplete or partly filled OCO" if orders.pair_qty is None
-                   else f"{free} {self.m.base} not covered by the open OCO")  # fmt: skip
-            self.log("CANCEL_OCO", reason=why)
+                   else f"{free} {m.base} not covered by the open OCO")  # fmt: skip
+            self.log("CANCEL_OCO", symbol=m.symbol, reason=why)
             try:
-                self.ex.cancel(self.m.symbol, orders.ours[0]["clientOrderId"])
+                self.ex.cancel(m.symbol, orders.ours[0]["clientOrderId"])
             except TraderError as e:  # LT3-S-5: re-read instead of trusting the reply
-                self.log("CANCEL_UNCLEAR", error=e)
-            if classify(self.ex.open_orders(self.m.symbol)).ours:
-                self.alert("Trader: could not cancel its OCO to re-protect; next step retries.")
+                self.log("CANCEL_UNCLEAR", symbol=m.symbol, error=e)
+            if classify(self.ex.open_orders(m.symbol)).ours:
+                self.alert(f"Trader: could not cancel its {m.base} OCO to re-protect; next step retries.")
                 return "cancel unresolved, retry next step"
-            free = self.ex.balances().get(f"{self.m.base}_free", Decimal(0))
+            free = self.ex.balances().get(f"{m.base}_free", Decimal(0))
+            cancelled = True
         if free * price >= min_notional(f):  # 5: coins without exits
             # a market order fills at once or never, so free coins were not taken
             # by any unconfirmed sell: protecting it is always safe
-            return self._protect(st, free, f)
-        if self.m.symbol in st["pos"] and not orders.ours:  # the last trade has closed
-            self.log("CLOSED", symbol=self.m.symbol, entry=st["pos"].pop(self.m.symbol)["entry"],
-                     leftover=free)  # fmt: skip
+            return self._protect(st, m, free, f)
+        if m.symbol in st["pos"] and not orders.ours:  # the last trade has closed
+            self.log("CLOSED", symbol=m.symbol, entry=st["pos"].pop(m.symbol)["entry"], leftover=free)
             self.save(st)
-            self.alert(f"Trader: {self.m.base} trade closed.")
-        return self._maybe_enter(st, f, price, bal)  # 6
+            self.alert(f"Trader: {m.base} trade closed.")
+        if cancelled:  # LT10-F-7: our cancel left only dust; no new trade this step
+            return f"OCO cancelled, {free} {m.base} left below the minimum order"
+        return None
 
-    def _maybe_enter(self, st: dict[str, Any], f: dict[str, dict[str, Any]],
-                     price: Decimal, bal: dict[str, Decimal]) -> str:  # fmt: skip
+    def _maybe_enter(self, st: dict[str, Any], fs: dict[str, dict[str, dict[str, Any]]],
+                     prices: dict[str, Decimal], bal: dict[str, Decimal]) -> str:  # fmt: skip
         if st["pending"]:  # LT3-S-2: any uncertain order blocks new trades
             return f"flat; waiting for {len(st['pending'])} unconfirmed order(s)"
         if st.get("block"):
             return f"flat; new trades stopped: {st['block']} (run: trader.py resume)"
         if (self.home / "STOP").exists():
             return "flat; STOP file present, no new trades"
-        equity = bal.get(QUOTE, Decimal(0)) + bal.get(self.m.base, Decimal(0)) * price
+        # the whole account: USDT plus every coin the bot looks after, at its last price
+        coins = [m for m in map(pair, fs) if m]
+        equity = bal.get(QUOTE, Decimal(0)) + sum(
+            (bal.get(m.base, Decimal(0)) * prices.get(m.symbol, Decimal(0)) for m in coins), Decimal(0))
         if equity < self.start * HALT_AT:
             st["block"] = f"equity {equity:.2f} < {HALT_AT} x start {self.start}"
             self.save(st)
@@ -620,33 +704,59 @@ class Bot:
             self.alert(f"Trader stopped new trades: account {equity:.2f} USDT is below "
                        f"80% of {self.start}.")  # fmt: skip
             return st["block"]
-        go, close, sma = signal(self.ex.klines(self.m.symbol, SMA_HOURS + 2), int(time.time() * 1000))
-        if not go:
-            return f"flat; close {close} <= SMA168 {sma:.2f}; equity {equity:.2f}"
-        spend = floor_to(bal.get(f"{QUOTE}_free", Decimal(0)) * FRACTION, "0.01")
-        # LT1-S-3: a gate only; the real exits are checked again after the fill
-        # whole lots are bought, then the fee: floor first, as the fill will (LT10-F-3)
-        guess = exits(price, floor_to(spend / price, f["LOT_SIZE"]["stepSize"]) * (1 - FEE_MARGIN), f)
-        why = problems(guess, f, price, self.ex.avg_price(self.m.symbol))
-        if why:
-            return f"flat; a {spend} USDT trade could not be protected: {'; '.join(why)}"
-        oid = cid(BUY_ID, self.m.base, 16)
-        intent = {"kind": "buy", "id": oid, "at": int(time.time()), "symbol": self.m.symbol}
+        now = int(time.time() * 1000)
+        many = len(self.cfg.coins) > 1
+        notes: list[str] = []
+        errors: list[str] = []
+        for base in self.cfg.coins:  # list order; the first coin that may trade is bought (S0 Q6)
+            m = market(base)
+            name = f"{base} " if many else ""
+            f, price = fs[m.symbol], prices.get(m.symbol)
+            if price is None or not can_buy(f):
+                notes.append(f"{base} not trading")
+                continue
+            try:
+                go, close, sma = signal(self.ex.klines(m.symbol, SMA_HOURS + 2), now)
+            except TraderError as e:  # skip this coin only; reported below
+                errors.append(f"{base}: {e}")
+                continue
+            if not go:
+                notes.append(f"{name}close {close} <= SMA168 {sma:.2f}")
+                continue
+            spend = floor_to(bal.get(f"{QUOTE}_free", Decimal(0)) * FRACTION, "0.01")
+            # LT1-S-3: a gate only; the real exits are checked again after the fill
+            # whole lots are bought, then the fee: floor first, as the fill will (LT10-F-3)
+            guess = exits(price, floor_to(spend / price, f["LOT_SIZE"]["stepSize"]) * (1 - FEE_MARGIN), f)
+            why = problems(guess, f, price, self.ex.avg_price(m.symbol))
+            if why:
+                notes.append(f"{name}a {spend} USDT trade could not be protected: {'; '.join(why)}")
+                continue
+            if errors:
+                self.alert(f"Trader skipped: {'; '.join(errors)}")
+            return self._buy(st, m, f, price, spend)
+        if errors:  # never silent: a coin that could not be checked is an error
+            raise TraderError("; ".join(errors))
+        return f"flat; {'; '.join(notes)}; equity {equity:.2f}"
+
+    def _buy(self, st: dict[str, Any], m: Market, f: dict[str, dict[str, Any]],
+             price: Decimal, spend: Decimal) -> str:  # fmt: skip
+        oid = cid(BUY_ID, m.base, 16)
+        intent = {"kind": "buy", "id": oid, "at": int(time.time()), "symbol": m.symbol}
         st["pending"].append(intent)
         self.save(st)  # written before any money moves (LT1-S-2, S-8)
         try:
-            o = self.ex.market_buy(self.m.symbol, spend, oid)
+            o = self.ex.market_buy(m.symbol, spend, oid)
         except Ambiguous as e:
             self.log("BUY_UNCLEAR", client_id=oid, error=e)
             time.sleep(RECHECK_S)  # LT6-F-3: ask again now, not in an hour
             self._settle(st, intent)
-            if self.m.symbol not in st["pos"] and intent not in st["pending"]:  # final, nothing filled (LT7-F-1)
+            if m.symbol not in st["pos"] and intent not in st["pending"]:  # final, nothing filled (LT7-F-1)
                 return "flat; buy did not fill"
-            if self.m.symbol not in st["pos"]:
+            if m.symbol not in st["pos"]:
                 self.alert(f"Trader: buy {oid} outcome unknown. New trades paused; "
-                           f"any {self.m.base} it bought is protected next step.")  # fmt: skip
+                           f"any {m.base} it bought is protected next step.")  # fmt: skip
                 return "flat; buy outcome unknown, checking again next step"
-            return self._protect(st, self._held_after_fill(price, f), f)
+            return self._protect(st, m, self._held_after_fill(m, price, f), f)
         except TraderError as e:  # a definite rejection: no order exists
             self._done(st, intent, "REJECTED", Decimal(0), Decimal(0))
             self.log("BUY_REJECTED", client_id=oid, error=e)
@@ -657,17 +767,17 @@ class Bot:
             return f"buy {o['status']}, checking again next step"
         self._done(st, intent, o["status"], Decimal(o["executedQty"]),
                    Decimal(o["cummulativeQuoteQty"]))  # fmt: skip
-        if self.m.symbol not in st["pos"]:
+        if m.symbol not in st["pos"]:
             return "flat; buy did not fill"
-        return self._protect(st, self._held_after_fill(price, f), f)
+        return self._protect(st, m, self._held_after_fill(m, price, f), f)
 
-    def _held_after_fill(self, price: Decimal, f: dict[str, dict[str, Any]]) -> Decimal:
+    def _held_after_fill(self, m: Market, price: Decimal, f: dict[str, dict[str, Any]]) -> Decimal:
         """Free coins after the fill and its fee; read once more if the balance has
         not caught up with the fill yet (LT6-F-4, LT6-BN-4)."""
-        held = self.ex.balances().get(f"{self.m.base}_free", Decimal(0))
+        held = self.ex.balances().get(f"{m.base}_free", Decimal(0))
         if held * price < min_notional(f):
             time.sleep(RECHECK_S)
-            held = self.ex.balances().get(f"{self.m.base}_free", Decimal(0))
+            held = self.ex.balances().get(f"{m.base}_free", Decimal(0))
         return held
 
     def _done(self, st: dict[str, Any], intent: dict[str, Any], status: str,
@@ -701,24 +811,27 @@ class Bot:
                        f"New trades are paused. Check Binance, then run: "
                        f"trader.py clear {intent['id']}")  # fmt: skip
 
-    def _protect(self, st: dict[str, Any], held: Decimal, f: dict[str, dict[str, Any]]) -> str:
-        last = self.ex.price(self.m.symbol)
-        pos = st["pos"].get(self.m.symbol)
+    def _protect(self, st: dict[str, Any], m: Market, held: Decimal, f: dict[str, dict[str, Any]]) -> str:
+        last = self.ex.price(m.symbol)
+        pos = st["pos"].get(m.symbol)
         entry = Decimal(pos["entry"]) if pos else last
+        # MC1-F-8: pos marks every coin this bot holds, so it stays managed (protected)
+        # even after it leaves COINS; saved with the intent or the block below
+        st["pos"].setdefault(m.symbol, {"entry": str(entry)})
         e = exits(entry, held, f)
-        why = problems(e, f, last, self.ex.avg_price(self.m.symbol))
+        why = problems(e, f, last, self.ex.avg_price(m.symbol))
         for _ in range(2):  # LT3-S-5: one retry after an uncertain placement
             if why:
                 break
-            tag = cid("", self.m.base, 16)  # BASE-<hex>: lt-tp-BASE-<hex>, lt-sl-..., lt-oco-...
-            intent = {"kind": "oco", "id": f"{TP_ID}{tag}", "at": int(time.time()), "symbol": self.m.symbol}
+            tag = cid("", m.base, 16)  # BASE-<hex>: lt-tp-BASE-<hex>, lt-sl-..., lt-oco-...
+            intent = {"kind": "oco", "id": f"{TP_ID}{tag}", "at": int(time.time()), "symbol": m.symbol}
             st["pending"].append(intent)
             self.save(st)
             try:
-                self.ex.oco_sell(self.m.symbol, e.qty, e.take, e.stop, tag)
+                self.ex.oco_sell(m.symbol, e.qty, e.take, e.stop, tag)
             except Ambiguous as err:
                 self.log("OCO_UNCLEAR", error=err)
-                if classify(self.ex.open_orders(self.m.symbol)).pair_qty is not None:
+                if classify(self.ex.open_orders(m.symbol)).pair_qty is not None:
                     self._done(st, intent, "NEW", Decimal(0), Decimal(0))
                     return "protected"
                 continue  # not visible: the intent stays pending; try once more
@@ -727,52 +840,52 @@ class Bot:
                 why = [f"OCO rejected: {err}"]
                 break
             self._done(st, intent, "NEW", Decimal(0), Decimal(0))
-            self.alert(f"Trader holds {e.qty} {self.m.base} @ {entry:.2f}; "
+            self.alert(f"Trader holds {e.qty} {m.base} @ {entry:.2f}; "
                        f"take profit {e.take}, stop {e.stop}.")  # fmt: skip
             self.log("OCO", qty=e.qty, take=e.take, stop=e.stop, entry=entry)
             return "protected"
         if not why:
-            self.alert(f"Trader: exits for {e.qty} {self.m.base} unconfirmed after two tries; "
+            self.alert(f"Trader: exits for {e.qty} {m.base} unconfirmed after two tries; "
                        f"checking next step. Look at Binance.")  # LT6-F-3  # fmt: skip
             return "protection outcome unknown, checking next step"
         st["block"] = f"protection failed: {'; '.join(why)}"  # LT3-S-6: no buy/sell loop
         self.save(st)
-        return self._sell_all(st, held, f, last, "; ".join(why))  # LT1-S-1
+        return self._sell_all(st, m, held, f, last, "; ".join(why))  # LT1-S-1
 
-    def _sell_all(self, st: dict[str, Any], held: Decimal, f: dict[str, dict[str, Any]],
+    def _sell_all(self, st: dict[str, Any], m: Market, held: Decimal, f: dict[str, dict[str, Any]],
                   last: Decimal, reason: str) -> str:  # fmt: skip
         qty = floor_to(held, f["LOT_SIZE"]["stepSize"])
         if qty * last < min_notional(f):
-            self.alert(f"Trader: {held} {self.m.base} unprotected and below Binance's minimum to sell.")
+            self.alert(f"Trader: {held} {m.base} unprotected and below Binance's minimum to sell.")
             return "unprotected dust"
-        if any(p["kind"] == "sell" for p in st["pending"]):  # LT2-S-6: never a second
-            self.alert(f"Trader: {held} {self.m.base} unprotected; an earlier sell is unconfirmed. "
+        if any(p["kind"] == "sell" and p["symbol"] == m.symbol for p in st["pending"]):  # LT2-S-6, per coin
+            self.alert(f"Trader: {held} {m.base} unprotected; an earlier sell is unconfirmed. "
                        f"Check Binance now.")  # fmt: skip
-            return f"unprotected {self.m.base}; an earlier sell is still unresolved"
-        oid = cid(SELL_ID, self.m.base, 16)
-        intent = {"kind": "sell", "id": oid, "at": int(time.time()), "symbol": self.m.symbol}
+            return f"unprotected {m.base}; an earlier sell is still unresolved"
+        oid = cid(SELL_ID, m.base, 16)
+        intent = {"kind": "sell", "id": oid, "at": int(time.time()), "symbol": m.symbol}
         st["pending"].append(intent)
         self.save(st)
         try:
-            o = self.ex.market_sell(self.m.symbol, qty, oid)
+            o = self.ex.market_sell(m.symbol, qty, oid)
         except Ambiguous as err:
             self.log("SELL_UNCLEAR", client_id=oid, error=err)
-            self.alert(f"Trader: emergency sell of {qty} {self.m.base} unconfirmed ({reason}). "
+            self.alert(f"Trader: emergency sell of {qty} {m.base} unconfirmed ({reason}). "
                        f"Check Binance now.")  # fmt: skip
             return "sell outcome unknown"
         except TraderError as err:
             self._done(st, intent, "REJECTED", Decimal(0), Decimal(0))
-            self.alert(f"Trader: emergency sell of {qty} {self.m.base} REJECTED ({err}). Check Binance now.")
+            self.alert(f"Trader: emergency sell of {qty} {m.base} REJECTED ({err}). Check Binance now.")
             return "sell rejected"
         if o["status"] not in NOT_FINAL:  # LT4-S-2: else it stays pending
             self._done(st, intent, o["status"], Decimal(o["executedQty"]), Decimal(0))
         self.log("SELL", client_id=oid, qty=qty, status=o["status"],
                  executed=o["executedQty"], reason=reason)  # fmt: skip
         if o["status"] != "FILLED" or Decimal(o["executedQty"]) != qty:  # LT1-S-7
-            self.alert(f"Trader: emergency sell of {qty} {self.m.base} is {o['status']} "
+            self.alert(f"Trader: emergency sell of {qty} {m.base} is {o['status']} "
                        f"({reason}). Check Binance now.")  # fmt: skip
             return f"sell incomplete ({o['status']})"
-        self.alert(f"Trader sold {qty} {self.m.base} at market: {reason}. New trades stopped "
+        self.alert(f"Trader sold {qty} {m.base} at market: {reason}. New trades stopped "
                    f"until you run: trader.py resume")  # fmt: skip
         return "closed at market"
 
@@ -824,10 +937,11 @@ def testnet_cycle(ex: Binance, mode: str, home: Path, alert: Any, m: Market = BT
             print(json.dumps({"buy": o["status"], "qty": o["executedQty"], "usdt": o["cummulativeQuoteQty"]}))
             if o["status"] == "FILLED":
                 with tempfile.TemporaryDirectory() as tmp:  # the real state.json is never touched
-                    bot = Bot(ex, Path(tmp), Decimal(1), lambda x: alert(f"[testnet-cycle] {x}"), m)
+                    bot = Bot(ex, Path(tmp), Decimal(1), lambda x: alert(f"[testnet-cycle] {x}"),
+                              Config((m.base,), 1))
                     entry = Decimal(o["cummulativeQuoteQty"]) / Decimal(o["executedQty"])
                     st = migrate({"v": STATE_V, "pos": {m.symbol: {"entry": str(entry)}}})
-                    result = bot._protect(st, bot._held_after_fill(price, f), f)
+                    result = bot._protect(st, m, bot._held_after_fill(m, price, f), f)
                 seen = classify(ex.open_orders(m.symbol))
                 print(json.dumps({"protect": result, "oco_on_binance_qty": str(seen.pair_qty)}))
                 ok = result == "protected" and seen.pair_qty is not None
@@ -876,7 +990,7 @@ def _run(env: Any, mode: str, alert: Any) -> int:
         # real money never runs silent: alerts were found unset on 2026-11-08
         raise TraderError("MODE=live needs TELEGRAM_TOKEN and TELEGRAM_CHAT in the env file")
     cfg = load_config(env)
-    if cfg != Config((BTC.base,), 1):  # removed when several coins are built (plan slices S4, S5)
+    if cfg != Config((BTC.base,), 1):  # removed after S5 (several trades) and S6 (status, summary for all coins)
         raise TraderError("this version trades BTC only: remove COINS and MAX_OPEN_TRADES "
                           "from the env file (or set COINS=BTC, MAX_OPEN_TRADES=1)")  # fmt: skip
     os.umask(0o077)  # state and logs readable by the trader user only (LT1-S-10)
@@ -897,7 +1011,7 @@ def _run(env: Any, mode: str, alert: Any) -> int:
         return testnet_flatten(ex, mode)
     if sys.argv[1:] == ["testnet-cycle"]:
         return testnet_cycle(ex, mode, home, alert)
-    bot = Bot(ex, home, Decimal(env["START_EQUITY"]), alert)
+    bot = Bot(ex, home, Decimal(env["START_EQUITY"]), alert, cfg)
     if sys.argv[1:] == ["resume"]:
         print(bot.resume())
         return 0
