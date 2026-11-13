@@ -23,9 +23,12 @@ Owner ran `multicoin_testnet_step2.txt` as root on 37.27.146.192 (MODE=testnet, 
 
 - The new client ids with the coin name (e.g. `lt-buy-cycle-XRP-<12 hex>`, 29 characters; `lt-tp-XRP-<16 hex>`) were accepted on testnet for all four coins: closes the S6 gate in ASTRA_CHECK_MULTI_EB58326 and S0 record 5.2 for these coins.
 - XRP's 4-decimal tick and 0.1 step, SOL's 0.001 step, ETH's 0.0001 step all rounded correctly; no exponent text in logs (MC1-F-9).
-- Note: ETH's OCO log line came 15 s after its SETTLED line (others 0-1 s); between them only the Telegram `[testnet-cycle]` alert is sent, so a slow Telegram call is the likely cause. Not an order risk (the OCO was already placed). Owner to confirm the four `[testnet-cycle]` Telegram messages arrived.
+- Note: ETH's OCO log line came 15 s after its SETTLED line (others 0-1 s); between them only the Telegram `[testnet-cycle]` alert is sent, so a slow Telegram call is the likely cause. Not an order risk (the OCO was already placed). Owner confirmed the four `[testnet-cycle]` Telegram messages arrived.
 
 ## status after
 Flat on all four coins, USDT 89609.18 = account value, `pending: []`, `block: null`, `state_found: false` (the cycle uses a temporary state), `open_orders_all_symbols: []`. All four signals false at 18:16Z (closes below SMA168).
 
 Next: start the timer for 5-7 days of hourly testnet steps (plan rollout gate 3). START_EQUITY stays 87000 (account now 89609; the 80% halt is at 69600).
+
+## Timer started
+Owner started the timer ~18:19Z; next run 19:02:00 UTC (list-timers). Its LAST 18:02:01 was the old BTC-only code before step 1 stopped the timer.
