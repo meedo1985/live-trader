@@ -31,10 +31,10 @@ HOUR = 3_600_000
 
 
 def candles(closes: list[float], now_ms: int) -> list[list[Any]]:
-    # the last candle is still open (close time in the future)
+    # as Binance: close time = open + 1h - 1ms; the last candle is still open (closes
+    # in the future), the one before it closed just now (LT10-F-9 checks its age)
     n = len(closes)
-    return [[0, 0, 0, 0, str(c), 0, now_ms - (n - 1 - i) * HOUR + (HOUR if i == n - 1 else -1)]
-            for i, c in enumerate(closes)]  # fmt: skip
+    return [[0, 0, 0, 0, str(c), 0, now_ms + (i - n + 2) * HOUR - 1] for i, c in enumerate(closes)]
 
 
 class Fake:
@@ -1198,7 +1198,7 @@ def test_held_coin_outside_the_list_is_managed_exit_only() -> None:
 
 
 def test_this_version_refuses_more_than_btc(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Until slices S4/S5, a multi-coin env file stops with an alert instead of
+    """Until slice S6 (status and summary for all coins), a multi-coin env file stops with an alert instead of
     silently trading BTC only."""
     monkeypatch.setattr(sys, "argv", ["trader.py"])
     env = {"BINANCE_API_KEY": "k", "BINANCE_API_SECRET": "s", "START_EQUITY": "50"}
@@ -1554,3 +1554,97 @@ def test_json_true_is_not_layout_1() -> None:
     """MC2-F-3."""
     with pytest.raises(t.TraderError, match="layout"):
         t.migrate({"v": True, "pos": {"BTCUSDT": {"entry": "1"}}})
+
+
+# --- multi-coin S5: several open trades -----------------------------------------
+
+
+def four(usdt: str = "50") -> Multi:
+    return Multi({"BTC": ("0", "100000"), "ETH": ("0", "2000"), "SOL": ("0", "80"), "XRP": ("0", "1")}, usdt=usdt)
+
+
+def capped(tmp_path: Path, ex: Multi, n: int, start: str = "50") -> t.Bot:
+    b = mbot(tmp_path, ex, ("BTC", "ETH", "SOL", "XRP"), start)
+    b.cfg = t.Config(b.cfg.coins, n)
+    return b
+
+
+def buys(ex: Multi) -> dict[str, list[Decimal]]:
+    return {s: [c[1] for c in f.calls if c[0] == "buy"] for s, f in ex.c.items() if "buy" in kinds(f)}
+
+
+def test_fifty_dollars_make_three_trades_one_per_step_then_the_cap(tmp_path: Path) -> None:
+    ex = four()
+    b = capped(tmp_path, ex, 3)
+    assert b.step() == "protected"
+    assert buys(ex) == {"BTCUSDT": [Decimal("10.00")]}  # never two buys in one step
+    assert b.step() == "protected"
+    assert b.step() == "protected"
+    assert buys(ex) == {"BTCUSDT": [Decimal("10.00")], "ETHUSDT": [Decimal("8.00")], "SOLUSDT": [Decimal("6.40")]}
+    out = b.step()  # 3 of 3: nothing is read for a new trade
+    assert out == ("BTCUSDT: protected trade open; ETHUSDT: protected trade open; "
+                   "SOLUSDT: protected trade open")  # fmt: skip
+    assert "klines" not in str(ex.c["XRPUSDT"].symbols) and kinds(ex.c["XRPUSDT"]) == []
+    b.cfg = t.Config(b.cfg.coins, 4)  # above the code ceiling, only to reach the next limit
+    assert "would exceed 50%" in b.step()
+    assert kinds(ex.c["XRPUSDT"]) == []
+
+
+def test_a_trade_needs_every_other_coin_flat_or_already_protected(tmp_path: Path) -> None:
+    ex = four()
+    b = capped(tmp_path, ex, 3)
+    b.step()  # BTC bought and protected
+    ex.c["BTCUSDT"].bal["BTC"] += Decimal("0.0001")  # uncovered BTC beside the OCO: re-protected first
+    assert b.step() == "protected"
+    assert kinds(ex.c["BTCUSDT"]) == ["buy", "oco", "cancel", "oco"] and kinds(ex.c["ETHUSDT"]) == []
+    assert b.step() == "protected"  # next step: ETH
+    assert kinds(ex.c["ETHUSDT"]) == ["buy", "oco"]
+
+
+def test_unconfirmed_order_on_any_coin_blocks_every_new_trade(tmp_path: Path) -> None:
+    ex = four()
+    b = capped(tmp_path, ex, 3)
+    b.step()
+    st = b.state()
+    st["pending"].append({"kind": "buy", "id": "lt-buy-SOL-gone", "at": int(time.time()), "symbol": "SOLUSDT"})
+    b.save(st)
+    assert b.step() == "1 of 3 trades open; waiting for 1 unconfirmed order(s)"
+    assert kinds(ex.c["ETHUSDT"]) == []
+
+
+def test_stop_file_and_halt_name_the_open_trades(tmp_path: Path) -> None:
+    ex = four()
+    b = capped(tmp_path, ex, 3)
+    b.step()
+    (tmp_path / "STOP").touch()
+    assert b.step() == "1 of 3 trades open; STOP file present, no new trades"
+
+
+def test_gate_is_one_lot_lower_than_the_last_price_suggests(tmp_path: Path) -> None:
+    """LT11-F-1: 7.00 USDT at 76,000 floors to 0.00009 BTC; at the last price the
+    stop leg would clear 5.25 USDT, but a fill one lot lower would not."""
+    ex = Fake(usdt="35", price="76000")
+    out = bot(tmp_path, ex, start="35").step()
+    assert "could not be protected" in out and ex.calls == []
+    ok = Fake(usdt="40", price="76000")  # 8.00 USDT: enough even one lot lower
+    assert bot(tmp_path / "ok", ok, start="40").step() == "protected"
+
+
+def test_stale_candles_are_never_traded_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """LT10-F-9."""
+    now = 10**13
+    with pytest.raises(t.TraderError, match="60 min old"):
+        t.signal(candles([100.0] * 170, now - 2 * t.HOUR_MS), now)  # newest closed: 1h + 1ms ago
+    ex = Fake()
+    monkeypatch.setattr(ex, "klines", lambda s, n: candles(ex.closes, int(time.time() * 1000) - 3 * t.HOUR_MS))
+    with pytest.raises(t.TraderError, match="min old"):
+        bot(tmp_path, ex).step()
+    assert ex.calls == []
+
+
+def test_slow_step_buys_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(t, "ENTRY_DEADLINE_S", -1)  # every step is "too slow"
+    ex = Fake()
+    out = bot(tmp_path, ex).step()
+    assert out.startswith("flat; step took") and out.endswith("no new trade")
+    assert ex.calls == []

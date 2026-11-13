@@ -67,6 +67,9 @@ FRACTION = Decimal("0.20")  # of free USDT per trade
 TAKE_PROFIT = Decimal("1.10")
 STOP = Decimal("0.95")
 SMA_HOURS = 168
+HOUR_MS = 3_600_000
+MAX_EXPOSURE = Decimal("0.50")  # coins held plus a new buy, of the whole account (S0 Q9a)
+ENTRY_DEADLINE_S = 600  # a step slower than this buys nothing: the signal may be stale (plan 2.7)
 HALT_AT = Decimal("0.80")  # of START_EQUITY
 FEE_MARGIN = Decimal("0.002")  # BTC commission headroom (Binance spot is 0.1%)
 NOTIONAL_MARGIN = Decimal("1.05")
@@ -233,6 +236,7 @@ class Ambiguous(TraderError):
 
 
 PAUSED = "paused: open orders not placed by this bot"
+PROTECTED = "protected trade open"  # an OCO already open and complete: no order this step
 SETTLE_AFTER_S = 3600  # after an hour unconfirmed, the owner is asked to check
 NOT_FINAL = ("NEW", "PARTIALLY_FILLED", "PENDING_NEW")  # the order may still execute
 RECHECK_S = 3  # wait before asking Binance again about a just-sent buy
@@ -382,6 +386,9 @@ def signal(klines: list[list[Any]], now_ms: int) -> tuple[bool, Decimal, Decimal
     closed = [k for k in klines if int(k[6]) < now_ms]
     if len(closed) < SMA_HOURS:
         raise TraderError(f"only {len(closed)} closed candles, need {SMA_HOURS}")
+    age = now_ms - int(closed[-1][6])
+    if age >= HOUR_MS:  # LT10-F-9: halted or stale data; never buy on an old close
+        raise TraderError(f"newest closed candle is {age // 60000} min old")
     closes = [Decimal(k[4]) for k in closed[-SMA_HOURS:]]
     sma = sum(closes, Decimal(0)) / SMA_HOURS
     return closes[-1] > sma, closes[-1], sma
@@ -596,6 +603,7 @@ class Bot:
     # -- the step --------------------------------------------------------------
 
     def _step(self) -> str:
+        t0 = time.monotonic()
         st = self.state()
         for p in list(st["pending"]):  # 2: settle what can be settled
             self._settle(st, p)
@@ -630,8 +638,11 @@ class Bot:
         busy = {s: r for s, r in out.items() if r is not None}
         if strays:
             busy["other"] = f"{PAUSED} ({', '.join(strays)})"
-        if not busy:  # 6: a new trade only when every coin is flat (multi-coin S4)
-            return self._maybe_enter(st, fs, prices, bal)
+        # 6: a new trade only when every coin is flat or protected by an OCO that was
+        # already open (no order sent this step, so `bal` is still current) and fewer
+        # than MAX_OPEN_TRADES trades are open (multi-coin S5)
+        if all(r.endswith(PROTECTED) for r in busy.values()) and len(busy) < self.cfg.max_open:
+            return self._maybe_enter(st, fs, prices, bal, len(busy), t0)
         if len(busy) == 1:
             return next(iter(busy.values()))
         return "; ".join(f"{s}: {r}" for s, r in busy.items())
@@ -650,7 +661,7 @@ class Bot:
             if not orders.ours and (total * price < min_notional(f) if price else total == 0):
                 return None  # nothing held here; this coin is simply not bought
             if orders.pair_qty is not None:
-                return f"{m.base} not trading now; protected trade open"
+                return f"{m.base} not trading now; {PROTECTED}"
             self.alert(f"Trader cannot protect {total} {m.base} now: {m.symbol} is not trading. Check Binance.")
             return f"{m.base} not trading now; no orders sent"
         step_size = Decimal(f["LOT_SIZE"]["stepSize"]).normalize()
@@ -660,7 +671,7 @@ class Bot:
             extra = floor_to(free, str(step_size))
             whole = (free + covered) * price >= min_notional(f)
             if orders.pair_qty is not None and not (extra > 0 and whole):
-                return "protected trade open"
+                return PROTECTED
             why = ("incomplete or partly filled OCO" if orders.pair_qty is None
                    else f"{free} {m.base} not covered by the open OCO")  # fmt: skip
             self.log("CANCEL_OCO", symbol=m.symbol, reason=why)
@@ -686,17 +697,19 @@ class Bot:
         return None
 
     def _maybe_enter(self, st: dict[str, Any], fs: dict[str, dict[str, dict[str, Any]]],
-                     prices: dict[str, Decimal], bal: dict[str, Decimal]) -> str:  # fmt: skip
+                     prices: dict[str, Decimal], bal: dict[str, Decimal], n_open: int, t0: float) -> str:  # fmt: skip
+        head = f"{n_open} of {self.cfg.max_open} trades open" if n_open else "flat"
         if st["pending"]:  # LT3-S-2: any uncertain order blocks new trades
-            return f"flat; waiting for {len(st['pending'])} unconfirmed order(s)"
+            return f"{head}; waiting for {len(st['pending'])} unconfirmed order(s)"
         if st.get("block"):
-            return f"flat; new trades stopped: {st['block']} (run: trader.py resume)"
+            return f"{head}; new trades stopped: {st['block']} (run: trader.py resume)"
         if (self.home / "STOP").exists():
-            return "flat; STOP file present, no new trades"
+            return f"{head}; STOP file present, no new trades"
         # the whole account: USDT plus every coin the bot looks after, at its last price
         coins = [m for m in map(pair, fs) if m]
-        equity = bal.get(QUOTE, Decimal(0)) + sum(
-            (bal.get(m.base, Decimal(0)) * prices.get(m.symbol, Decimal(0)) for m in coins), Decimal(0))
+        usdt = bal.get(QUOTE, Decimal(0))
+        equity = usdt + sum((bal.get(m.base, Decimal(0)) * prices.get(m.symbol, Decimal(0)) for m in coins),
+                            Decimal(0))  # fmt: skip
         if equity < self.start * HALT_AT:
             st["block"] = f"equity {equity:.2f} < {HALT_AT} x start {self.start}"
             self.save(st)
@@ -704,7 +717,9 @@ class Bot:
             self.alert(f"Trader stopped new trades: account {equity:.2f} USDT is below "
                        f"80% of {self.start}.")  # fmt: skip
             return st["block"]
-        now = int(time.time() * 1000)
+        spend = floor_to(bal.get(f"{QUOTE}_free", Decimal(0)) * FRACTION, "0.01")
+        if equity - usdt + spend > equity * MAX_EXPOSURE:  # a second, independent limit (plan 1)
+            return f"{head}; coins {equity - usdt:.2f} + {spend} USDT would exceed 50% of {equity:.2f}"
         many = len(self.cfg.coins) > 1
         notes: list[str] = []
         errors: list[str] = []
@@ -712,31 +727,43 @@ class Bot:
             m = market(base)
             name = f"{base} " if many else ""
             f, price = fs[m.symbol], prices.get(m.symbol)
-            if price is None or not can_buy(f):
+            if out_of_list := (price is None or not can_buy(f)):
                 notes.append(f"{base} not trading")
-                continue
+            if out_of_list or self._holds(m, bal, price, f, st):
+                continue  # a coin already in a trade is never bought again
             try:
-                go, close, sma = signal(self.ex.klines(m.symbol, SMA_HOURS + 2), now)
+                kl = self.ex.klines(m.symbol, SMA_HOURS + 2)
+                go, close, sma = signal(kl, int(time.time() * 1000))  # the clock after the reply
             except TraderError as e:  # skip this coin only; reported below
                 errors.append(f"{base}: {e}")
                 continue
             if not go:
                 notes.append(f"{name}close {close} <= SMA168 {sma:.2f}")
                 continue
-            spend = floor_to(bal.get(f"{QUOTE}_free", Decimal(0)) * FRACTION, "0.01")
-            # LT1-S-3: a gate only; the real exits are checked again after the fill
-            # whole lots are bought, then the fee: floor first, as the fill will (LT10-F-3)
-            guess = exits(price, floor_to(spend / price, f["LOT_SIZE"]["stepSize"]) * (1 - FEE_MARGIN), f)
+            # LT1-S-3: a gate only; the real exits are checked again after the fill.
+            # Whole lots are bought, then the fee: floor first, as the fill will (LT10-F-3),
+            # and one lot fewer: the market buy fills at the ask, maybe above `price` (LT11-F-1)
+            step = f["LOT_SIZE"]["stepSize"]
+            guess = exits(price, (floor_to(spend / price, step) - Decimal(step)) * (1 - FEE_MARGIN), f)
             why = problems(guess, f, price, self.ex.avg_price(m.symbol))
             if why:
                 notes.append(f"{name}a {spend} USDT trade could not be protected: {'; '.join(why)}")
                 continue
             if errors:
                 self.alert(f"Trader skipped: {'; '.join(errors)}")
+            took = time.monotonic() - t0
+            if took > ENTRY_DEADLINE_S:  # the signal and prices are too old to act on
+                return f"{head}; step took {took:.0f}s, no new trade"
             return self._buy(st, m, f, price, spend)
         if errors:  # never silent: a coin that could not be checked is an error
             raise TraderError("; ".join(errors))
-        return f"flat; {'; '.join(notes)}; equity {equity:.2f}"
+        return f"{head}; {'; '.join(notes)}; equity {equity:.2f}"
+
+    @staticmethod
+    def _holds(m: Market, bal: dict[str, Decimal], price: Decimal, f: dict[str, dict[str, Any]],
+               st: dict[str, Any]) -> bool:  # fmt: skip
+        """An open trade on this coin: recorded, or worth at least the minimum order."""
+        return m.symbol in st["pos"] or bal.get(m.base, Decimal(0)) * price >= min_notional(f)
 
     def _buy(self, st: dict[str, Any], m: Market, f: dict[str, dict[str, Any]],
              price: Decimal, spend: Decimal) -> str:  # fmt: skip
@@ -990,7 +1017,7 @@ def _run(env: Any, mode: str, alert: Any) -> int:
         # real money never runs silent: alerts were found unset on 2026-11-08
         raise TraderError("MODE=live needs TELEGRAM_TOKEN and TELEGRAM_CHAT in the env file")
     cfg = load_config(env)
-    if cfg != Config((BTC.base,), 1):  # removed after S5 (several trades) and S6 (status, summary for all coins)
+    if cfg != Config((BTC.base,), 1):  # removed with S6 (status and summary for all coins)
         raise TraderError("this version trades BTC only: remove COINS and MAX_OPEN_TRADES "
                           "from the env file (or set COINS=BTC, MAX_OPEN_TRADES=1)")  # fmt: skip
     os.umask(0o077)  # state and logs readable by the trader user only (LT1-S-10)
