@@ -31,4 +31,4 @@ Flat on all four coins, USDT 89609.18 = account value, `pending: []`, `block: nu
 Next: start the timer for 5-7 days of hourly testnet steps (plan rollout gate 3). START_EQUITY stays 87000 (account now 89609; the 80% halt is at 69600).
 
 ## Timer started
-Owner started the timer ~18:19Z; next run 19:02:00 UTC (list-timers). Its LAST 18:02:01 was the old BTC-only code before step 1 stopped the timer.
+Owner started the timer ~18:19Z; next run 19:02:00 UTC (list-timers). Its LAST 18:02:01 is not explained from the pasted output (when step 1 stopped the timer is not shown). Harmless either way: the status right after showed no state file and no open order on any symbol, so no step had acted with the four coins (it would have put exits on the pre-filled ETH, SOL and XRP). To confirm at the first log check: `journalctl -u live-trader.service --since "2026-11-13 17:30" -o cat`.
