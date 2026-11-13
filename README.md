@@ -26,6 +26,8 @@ money you can afford to lose. Start: about $50.
 ## What it can lose
 - Trades are 20% of free USDT: $10, $8, $6.40 with $50. A fourth would be too
   small for Binance's minimum order, so 3 is the real limit at this size.
+  The $6.40 trade usually cannot be BTC (one BTC lot is about $1, too coarse
+  for a valid stop at that size); the bot then tries the next coin.
 - One stop loses about $0.50. **Three stops together lose about $1.20 to
   $1.50** (about 3% of the account), more if a fast drop fills the market stop
   below -5%. More coins also means more fees and more messages.
@@ -53,8 +55,13 @@ money you can afford to lose. Start: about $50.
 - A coin that is halted or delisted gets no orders; if the bot holds it you
   get an alert. If Binance stops answering for a delisted coin (error every
   hour, other coins still protected): remove it from `COINS`; if the bot still
-  had a trade on it, check Binance and remove its entry under `pos` in
-  `/var/lib/live-trader/state/state.json` by hand (MC3-F-10).
+  had a trade on it, check Binance, then remove its entry under `pos` in the
+  state file (MC3-F-10). Never edit that file by hand with an editor: a typo
+  stops every step before any protection. Use exactly (replace XRP):
+  `sudo systemctl stop live-trader.timer`, wait until
+  `systemctl is-active live-trader.service` says `inactive`, then
+  `sudo -u trader python3 -c 'import json,sys; p="/var/lib/live-trader/state/state.json"; d=json.load(open(p)); d["pos"].pop(sys.argv[1]+"USDT"); json.dump(d,open(p,"w"))' XRP`,
+  run `status` (no `state_error`), then `sudo systemctl start live-trader.timer`.
 - A step slower than 10 minutes buys nothing (prices too old). systemd stops a
   hung step after 30 minutes.
 - **When it is not sure, it asks you.** An order whose outcome is uncertain
@@ -76,8 +83,9 @@ money you can afford to lose. Start: about $50.
 - `touch /var/lib/live-trader/STOP` stops NEW trades (held coins stay
   protected); delete it to resume.
 - Three "alive" Telegram messages a day (06, 12, 18 UTC): last step, account
-  value, one line per coin held with its take profit and stop, or a WARNING if
-  a coin is held without both exits. **No message at 06/12/18 UTC means check
+  value, "Open trades N of max M", one line per coin held with its take
+  profit and stop, or a WARNING if a coin is held without both exits, and
+  any small leftovers. **No message at 06/12/18 UTC means check
   the server** (stopped, down, or that step failed: then an error alert came
   instead).
 - One process at a time (file lock). systemd creates the state folder
@@ -108,7 +116,7 @@ and any unknown command):
 
     sudo -u trader bash -c 'set -a; . /etc/live-trader/env; set +a; python3 /opt/live-trader/trader.py status'
 
-- `status` — every coin (held, price, buy signal), USDT, account value,
+- `status` — which state file it read, every coin (held, price, buy signal, recorded trade), USDT, account value,
   pending orders, a stop reason if any, and the open orders of ALL symbols.
   Changes nothing.
 - `resume` — allow new trades again after a stop.
@@ -125,10 +133,15 @@ real state.
 1. Testnet (fake money): keys from https://testnet.binance.vision (log in
    with GitHub, "Generate HMAC_SHA256 Key"). After pulling a new version:
    `sudo cp deploy/live-trader.service deploy/live-trader.timer /etc/systemd/system/`
-   and `sudo systemctl daemon-reload`. Run `status` (no open order on any
-   symbol), then `testnet-flatten`, then `testnet-cycle` (must print
-   `CYCLE OK` for every coin), then 5 to 7 days of hourly steps with the
-   coins set and `MAX_OPEN_TRADES=3`.
+   and `sudo systemctl daemon-reload`; check
+   `systemctl show live-trader.service -p TimeoutStartUSec` says `30min`.
+   **Stop the timer first** (`testnet-flatten` takes no lock and could sell
+   a coin the hourly step just bought). Run `status`: `state_found` and
+   `state_file` as expected, and `open_orders_all_symbols` empty. Then
+   `testnet-flatten`, then `testnet-cycle` (must print `CYCLE OK` for every
+   coin; a coin with a trade open is refused until that trade closes), then
+   start the timer again for 5 to 7 days of hourly steps with the coins set
+   and `MAX_OPEN_TRADES=3`.
 2. Only then a real key and `MODE=live` (stage 1 settings above), with about
    $50 in USDT. Switching: stop the timer, move `/var/lib/live-trader/state`
    aside (testnet state must not carry over), set `MODE=live` and
@@ -140,11 +153,18 @@ real state.
 - **Fewer coins, same code (preferred):** remove the `COINS` and
   `MAX_OPEN_TRADES` lines (BTC only, one trade). Coins still held stay
   protected until their trades close; nothing new is bought there.
-- **Older code:** only when `status` shows no coin held and no pending order.
-  Stop the timer, check out the old commit, move
-  `/var/lib/live-trader/state/state.json` aside (if `state.v1.json` exists,
-  put it back as `state.json`), copy back the old unit files and run
-  `daemon-reload`, start the timer. Older code reads BTC only and would not
-  look after other coins.
+- **Older code** (01fc213, the last BTC-only version the server ran):
+  1. stop the timer and wait until `systemctl is-active live-trader.service`
+     says `inactive` (a step at minute 02 could still buy);
+  2. run `status`: go on only with no coin held, no pending order and no
+     `block` (a stop reason would be lost; if there is one, clear its cause
+     first or keep a `STOP` file in place);
+  3. `git -C /opt/live-trader checkout 01fc213`, copy its unit files back,
+     `sudo systemctl daemon-reload`;
+  4. move `/var/lib/live-trader/state/state.json` aside and start without a
+     state file. Do not restore `state.v1.json`: it is the oldest copy and
+     holds stale entries;
+  5. start the timer. Older code reads BTC only and would not look after
+     other coins.
 
 Tests: `python -m pytest tests` (fake exchange, no network).

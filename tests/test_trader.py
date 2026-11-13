@@ -955,7 +955,7 @@ def test_live_mode_refuses_to_run_without_telegram(monkeypatch: pytest.MonkeyPat
 def test_summary_flat_protected_and_unprotected() -> None:
     ex = Fake()
     s = t.summary(ex, "live", "flat; close 1 <= SMA168 2")  # type: ignore[arg-type]
-    assert "alive" in s and "50.00 USDT" in s and "No open trade." in s
+    assert "alive" in s and "50.00 USDT" in s and "Open trades: 0 of max 1" in s
     ex.orders = [{**Fake.leg("LIMIT_MAKER", t.TP_ID + "a", Decimal("0.0001")), "price": "110000"},
                  {**Fake.leg("STOP_LOSS", t.SL_ID + "a", Decimal("0.0001")), "stopPrice": "95000"}]
     assert "BTC: 0 held, take profit 110000, stop 95000" in t.summary(ex, "live", "protected trade open")  # type: ignore[arg-type]
@@ -966,7 +966,8 @@ def test_summary_flat_protected_and_unprotected() -> None:
     assert "WARNING" in t.summary(ex, "live", "x")  # type: ignore[arg-type]
     ex.orders = []
     ex.bal["BTC"] = Decimal("0.00002")  # 2 USDT of dust
-    assert "No open trade." in t.summary(ex, "live", "x")  # type: ignore[arg-type]
+    s = t.summary(ex, "live", "x")  # type: ignore[arg-type]
+    assert "Open trades: 0 of max 1" in s and "Small leftovers: 0.00002 BTC" in s
 
 
 def test_summary_never_raises() -> None:
@@ -1043,7 +1044,7 @@ def test_alerts_name_the_coin(tmp_path: Path) -> None:
     assert b.step() == "protected"
     assert ex.symbols == {"ETHUSDT"}
     assert alerts and " ETH @ " in alerts[0] and "BTC" not in alerts[0]
-    s = t.summary(ex, "testnet", "x", ("ETH",))  # type: ignore[arg-type]
+    s = t.summary(ex, "testnet", "x", t.Config(("ETH",), 1))  # type: ignore[arg-type]
     assert "ETH: " in s and "take profit" in s and "BTC" not in s
 
 
@@ -1817,11 +1818,11 @@ def test_summary_two_protected_one_unprotected_and_dust(tmp_path: Path) -> None:
     b = mbot(tmp_path, ex, ("BTC", "ETH"))
     assert b.step() == "BTCUSDT: protected; ETHUSDT: protected"  # SOL and XRP are not listed
     ex.bal["XRP"] = Decimal("2")  # 1 USDT: dust
-    s = t.summary(ex, "testnet", "x", ("BTC", "ETH", "SOL", "XRP"))  # type: ignore[arg-type]
+    s = t.summary(ex, "testnet", "x", t.Config(("BTC", "ETH", "SOL", "XRP"), 3))  # type: ignore[arg-type]
     assert "BTC: 0.0001 held, take profit 110000, stop 95000" in s
     assert "ETH: 0.005 held, take profit 2200, stop 1900" in s
     assert "WARNING: 0.1 SOL held without complete exit orders" in s
-    assert "XRP" not in s and "No open trade" not in s
+    assert "Open trades: 3 of max 3" in s and "Small leftovers: 2 XRP" in s
     assert "Account: 86.00 USDT (50.00 USDT + coins)" in s  # 50 + 10 + 10 + 15 + 1 (dust counts)
 
 
@@ -1886,3 +1887,160 @@ def test_alert_texts_never_show_exponents_or_lose_small_prices(tmp_path: Path) -
     assert b.step() == "protected"
     assert alerts[0] == "Trader holds 20 XRP @ 0.5000; take profit 0.550, stop 0.475."
     assert "E+" not in (tmp_path / "logs" / "trades.jsonl").read_text()
+
+
+# --- MC4 repairs (Fable review of S6-S7 at 0c60926) ----------------------------
+
+
+def _status(ex: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+            **extra: str) -> dict[str, Any]:  # fmt: skip
+    monkeypatch.setattr(t, "Binance", lambda *a: ex)
+    monkeypatch.setattr(t.sys, "argv", ["trader.py", "status"])
+    env = {"BINANCE_API_KEY": "k", "BINANCE_API_SECRET": "s", "START_EQUITY": "50", "TRADER_HOME": str(tmp_path),
+           **extra}  # fmt: skip
+    assert t._run(env, "testnet", print) == 0
+    out: dict[str, Any] = json.loads(capsys.readouterr().out)
+    return out
+
+
+def test_status_shows_the_state_and_never_saves_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                   capsys: pytest.CaptureFixture[str]) -> None:  # fmt: skip
+    """M01, M03, M04, M06, M07, M08, M42, MC4-F-3: an exit-only coin from the state, pending, block."""
+    ex = Multi({"BTC": ("0", "100000"), "ETH": ("0", "2000"), "SOL": ("0.1", "150")})
+    (tmp_path / "state").mkdir()
+    v1 = json.dumps({"pending": [{"kind": "buy", "id": "lt-buy-x", "at": 1}], "block": "test stop"})
+    (tmp_path / "state" / "state.json").write_text(v1)  # a v1 file: status must not migrate or save it
+    out = _status(ex, tmp_path, monkeypatch, capsys, COINS="BTC,ETH", MAX_OPEN_TRADES="2")
+    assert (tmp_path / "state" / "state.json").read_text() == v1 and not list((tmp_path / "state").glob("*.v1*"))
+    assert out["state_found"] is True and out["state_error"] is None and out["max_open_trades"] == 2
+    assert out["pending"][0]["id"] == "lt-buy-x" and out["pending"][0]["symbol"] == "BTCUSDT"
+    assert out["block"] == "test stop"
+    assert out["coins"]["BTC"]["may_buy"] is True and out["coins"]["ETH"]["may_buy"] is True
+    state = {"v": 2, "pending": [], "pos": {"SOLUSDT": {"entry": "140"}}}
+    (tmp_path / "state" / "state.json").write_text(json.dumps(state))
+    out = _status(ex, tmp_path, monkeypatch, capsys, COINS="BTC,ETH")
+    sol = out["coins"]["SOL"]
+    assert sol["may_buy"] is False and "buy_signal" not in sol and sol["trade_recorded"] == {"entry": "140"}
+    assert kinds(ex.c["SOLUSDT"]) == [] and "SOLUSDT" not in ex.c["SOLUSDT"].symbols  # no klines for it
+
+
+@pytest.mark.parametrize("text", ["", "{not json", '{"v": 9}'])
+def test_status_survives_a_broken_state_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                             capsys: pytest.CaptureFixture[str], text: str) -> None:  # fmt: skip
+    """MC4-F-2: balances and open orders are still printed."""
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "state.json").write_text(text)
+    out = _status(Fake(), tmp_path, monkeypatch, capsys)
+    assert out["state_error"] and out["usdt"] == "50" and out["open_orders_all_symbols"] == []
+
+
+def oco(f: Fake, qty: str, take: str = "110000", stop: str = "95000") -> None:
+    """The bot's complete OCO on this coin, as openOrders shows it."""
+    sym = f"{f.base}USDT"
+    f.orders = [{**Fake.leg("LIMIT_MAKER", f"{t.TP_ID}{f.base}-a", Decimal(qty), symbol=sym), "price": take},
+                {**Fake.leg("STOP_LOSS", f"{t.SL_ID}{f.base}-a", Decimal(qty), symbol=sym), "stopPrice": stop}]
+
+
+def test_summary_rules_per_coin() -> None:
+    """M09-M14: exit-only coin with an OCO, no price, partial cover, lone leg."""
+    ex = Multi({"BTC": ("0.0002", "100000"), "ETH": ("0", "2000"), "SOL": ("0.1", "150"), "XRP": ("20", "0.5")})
+    oco(ex.c["BTCUSDT"], "0.0001")  # covers only half of the BTC held (LT9-R-1)
+    ex.c["ETHUSDT"].orders = [Fake.leg("LIMIT_MAKER", f"{t.TP_ID}ETH-a", Decimal("0.005"), symbol="ETHUSDT")]
+    oco(ex.c["SOLUSDT"], "0.1", "165", "142.5")  # SOL not listed: exit-only, known from its OCO
+    ex.gone.add("XRPUSDT")  # no price
+    s = t.summary(ex, "testnet", "x", t.Config(("BTC", "ETH", "XRP"), 3))  # type: ignore[arg-type]
+    assert "WARNING: 0.0002 BTC held without complete" in s
+    assert "WARNING: 0 ETH held without complete" in s
+    assert "SOL: 0.1 held, take profit 165, stop 142.5" in s
+    assert "WARNING: 20 XRP has no price now" in s
+    assert "Open trades: 4 of max 3" in s
+
+
+def test_summary_lists_an_exit_only_coin_from_the_state() -> None:
+    """MC4-F-1: a held coin left the list and has no order yet."""
+    ex = Multi({"BTC": ("0", "100000"), "SOL": ("0.1", "150")})
+    st = {"v": 2, "pending": [], "pos": {"SOLUSDT": {"entry": "150"}}}
+    s = t.summary(ex, "testnet", "x", t.Config(("BTC",), 1), st)  # type: ignore[arg-type]
+    assert "WARNING: 0.1 SOL held without complete" in s and "Account: 65.00 USDT" in s
+
+
+def test_summary_never_raises_on_any_error() -> None:
+    """MC4-F-10."""
+    ex = Fake()
+    ex.prices = lambda: {"BTCUSDT": "not a number"}  # type: ignore[method-assign,dict-item,return-value]
+    assert "Balances unavailable" in t.summary(ex, "live", "x")  # type: ignore[arg-type]
+
+
+def test_hourly_summary_gets_the_coins_and_the_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """M39 and MC4-F-1 on the real path."""
+    seen: list[Any] = []
+    monkeypatch.setattr(t, "summary", lambda ex, mode, result, cfg, st: seen.append((cfg, st)) or "s")
+    ex = two()
+    ex.c["BTCUSDT"].closes = ex.c["ETHUSDT"].closes = [100000.0] * 170  # no signal: nothing bought
+    monkeypatch.setattr(t, "Binance", lambda *a: ex)
+    monkeypatch.setattr(t.sys, "argv", ["trader.py"])
+    monkeypatch.setattr(t.time, "gmtime", lambda *a: time.struct_time((2026, 11, 8, 12, 2, 0, 6, 312, 0)))
+    env = {"BINANCE_API_KEY": "k", "BINANCE_API_SECRET": "s", "START_EQUITY": "50", "TRADER_HOME": str(tmp_path),
+           "COINS": "BTC,ETH", "MAX_OPEN_TRADES": "2"}  # fmt: skip
+    assert t._run(env, "testnet", print) == 0
+    assert seen[0][0] == t.Config(("BTC", "ETH"), 2) and seen[0][1]["v"] == 2
+
+
+def _testnet(ex: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *args: str) -> int:
+    monkeypatch.setattr(t, "Binance", lambda *a: ex)
+    monkeypatch.setattr(t.sys, "argv", ["trader.py", *args])
+    env = {"BINANCE_API_KEY": "k", "BINANCE_API_SECRET": "s", "START_EQUITY": "50", "TRADER_HOME": str(tmp_path),
+           "COINS": "BTC,ETH"}  # fmt: skip
+    return t._run(env, "testnet", print)
+
+
+def test_testnet_commands_reach_every_listed_coin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """M18, M21, M24."""
+    ex = two(btc="1", eth="1")
+    assert _testnet(ex, tmp_path, monkeypatch, "testnet-flatten") == 0
+    assert kinds(ex.c["BTCUSDT"]) == ["sell"] and kinds(ex.c["ETHUSDT"]) == ["sell"]
+    ex = two()
+    assert _testnet(ex, tmp_path, monkeypatch, "testnet-cycle") == 0
+    assert kinds(ex.c["BTCUSDT"]) == kinds(ex.c["ETHUSDT"]) == ["buy", "oco", "cancel", "sell"]
+    ex = two()
+    assert _testnet(ex, tmp_path, monkeypatch, "testnet-cycle", "eth") == 0
+    assert kinds(ex.c["BTCUSDT"]) == [] and kinds(ex.c["ETHUSDT"]) == ["buy", "oco", "cancel", "sell"]
+
+
+def test_one_coin_failing_still_runs_the_others_and_exits_non_zero(tmp_path: Path,
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    """M20, M28, MC4-F-7, MC4-F-8."""
+    ex = two()
+    ex.c["BTCUSDT"].orders = [{"clientOrderId": "web_1"}]  # BTC: open order, cycle refused
+    assert _testnet(ex, tmp_path, monkeypatch, "testnet-cycle") == 2
+    assert kinds(ex.c["BTCUSDT"]) == [] and kinds(ex.c["ETHUSDT"]) == ["buy", "oco", "cancel", "sell"]
+    ex = two(btc="1", eth="1")
+
+    def down(*a: Any) -> Any:
+        raise t.Ambiguous("timeout")
+
+    monkeypatch.setattr(ex.c["BTCUSDT"], "filters", down)
+    assert _testnet(ex, tmp_path, monkeypatch, "testnet-flatten") == 1
+    assert kinds(ex.c["ETHUSDT"]) == ["sell"]
+    ex = two(eth="1")
+    ex.c["ETHUSDT"].sell_partial = True  # EXPIRED half sale: not a clean flatten
+    assert _testnet(ex, tmp_path, monkeypatch, "testnet-flatten") == 1
+
+
+def test_low_priced_coin_texts_use_plain_numbers(tmp_path: Path) -> None:
+    """M33-M36: steps of 10 and a SMA note at the close's precision."""
+    ex = Fake(usdt="50", price="104", base="XRP")
+    ex.closes = [0.123456] * 170  # no signal; the note keeps the close's precision
+    ex.f = {**FILTERS, "LOT_SIZE": {"minQty": "10", "maxQty": "9000000", "stepSize": "10"},
+            "PRICE_FILTER": {"minPrice": "10", "maxPrice": "100000", "tickSize": "10"}}  # fmt: skip
+    b = t.Bot(ex, tmp_path, Decimal(50), print, t.Config(("XRP",), 1))  # type: ignore[arg-type]
+    assert b.step().endswith("SMA168 0.123456; equity 50.00")
+    alerts: list[str] = []
+    b = t.Bot(ex, tmp_path / "b", Decimal(50), alerts.append, t.Config(("XRP",), 1))  # type: ignore[arg-type]
+    ex.bal["XRP"] = Decimal("25")
+    st = t.migrate({"v": 2, "pos": {"XRPUSDT": {"entry": "100"}}})
+    assert b._protect(st, t.market("XRP"), Decimal("25"), ex.f) == "protected"
+    assert alerts[-1] == "Trader holds 20 XRP @ 100; take profit 110, stop 100."
+    ex.orders, ex.locked, ex.bal["XRP"] = [], Decimal(0), Decimal("25")
+    b._sell_all(st, t.market("XRP"), Decimal("25"), ex.f, Decimal(100), "test")
+    assert "sold 20 XRP" in alerts[-1] and "E+" not in " ".join(alerts)

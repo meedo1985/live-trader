@@ -53,6 +53,8 @@ echo "=== 4. timer, service, failed units"
 systemctl is-enabled live-trader.timer; systemctl is-active live-trader.timer
 systemctl list-timers live-trader.timer --no-pager | head -3
 systemctl --failed --no-pager --no-legend | head -5
+echo "--- step time limit (must be 30min, MC4-F-12)"
+systemctl show live-trader.service -p TimeoutStartUSec
 echo "--- last 24h: lines with error/alert/traceback (empty is good)"
 journalctl -u live-trader.service --since -24h --no-pager | grep -iE 'error|traceback|alert|refus|block' | tail -20
 echo "--- last 5 runs"

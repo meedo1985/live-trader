@@ -22,8 +22,10 @@ Every step, in this order (Sol review LT1-S-1..8):
    without exits are protected now, whatever STOP or the halt say; if valid
    exits cannot be placed they are sold at market and the sale verified; one
    coin's error never skips another coin's protection;
-5. only then, and only when every coin is flat, may a NEW trade start on the
-   first listed coin with a signal: not with a STOP file, not when halted,
+5. only then, and only when every coin is flat or already protected (no order
+   sent this step) and fewer than MAX_OPEN_TRADES trades are open, may a NEW
+   trade start on the first flat listed coin with a signal: not with a STOP
+   file, not when halted,
    not below 80% of START_EQUITY, and only if the exits it would need pass
    Binance's filters after fees and rounding.
 
@@ -58,7 +60,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 QUOTE = "USDT"
 
@@ -74,7 +76,7 @@ HOUR_MS = 3_600_000
 MAX_EXPOSURE = Decimal("0.50")  # coins held plus a new buy, of the whole account (S0 Q9a)
 ENTRY_DEADLINE_S = 600  # a step slower than this buys nothing: the signal may be stale (plan 2.7)
 HALT_AT = Decimal("0.80")  # of START_EQUITY
-FEE_MARGIN = Decimal("0.002")  # BTC commission headroom (Binance spot is 0.1%)
+FEE_MARGIN = Decimal("0.002")  # commission headroom, taken in the bought coin (Binance spot is 0.1%)
 NOTIONAL_MARGIN = Decimal("1.05")
 TP_ID, SL_ID, BUY_ID, SELL_ID = "lt-tp-", "lt-sl-", "lt-buy-", "lt-sell-"
 URLS = {"testnet": "https://testnet.binance.vision", "live": "https://api.binance.com"}
@@ -955,7 +957,7 @@ def testnet_flatten(ex: Binance, mode: str, m: Market = BTC) -> int:
     o = ex.market_sell(m.symbol, qty, cid(f"{SELL_ID}flatten-", m.base, 8))
     print(json.dumps({"coin": m.base, "sold": o.get("executedQty"), "status": o.get("status"),
                       "usdt": o.get("cummulativeQuoteQty")}))  # fmt: skip
-    return 0
+    return 0 if o.get("status") == "FILLED" else 1  # MC4-F-8
 
 
 def testnet_cycle(ex: Binance, mode: str, home: Path, alert: Any, m: Market = BTC) -> int:
@@ -966,7 +968,7 @@ def testnet_cycle(ex: Binance, mode: str, home: Path, alert: Any, m: Market = BT
         return 2
     with single_instance(home / "state" / "lock"):  # never beside a real step
         if ex.open_orders(m.symbol):
-            print("refused: open orders exist")
+            print(f"{m.base}: refused: open orders exist")
             return 2
         f = ex.filters(m.symbol)
         price = ex.price(m.symbol)
@@ -990,8 +992,21 @@ def testnet_cycle(ex: Binance, mode: str, home: Path, alert: Any, m: Market = BT
                 ex.cancel(m.symbol, seen.ours[0]["clientOrderId"])
                 time.sleep(RECHECK_S)  # let Binance unlock the coins before selling them
             testnet_flatten(ex, mode, m)
-            print("CYCLE OK" if ok else "CYCLE FAILED", "- now run: trader.py status")
+            print(f"{m.base}: CYCLE OK" if ok else f"{m.base}: CYCLE FAILED", "- now run: trader.py status")
         return 0 if ok else 1
+
+
+def each_coin(coins: Iterable[str], run: Callable[[Market], int]) -> int:
+    """A testnet command for each coin: one coin's error is printed and the
+    others still run (MC4-F-7); the exit code is the worst one."""
+    code = 0
+    for c in coins:
+        try:
+            code = max(code, run(market(c)))
+        except TraderError as e:
+            print(f"{c}: error: {e}")
+            code = max(code, 1)
+    return code
 
 
 def main() -> int:
@@ -1038,13 +1053,13 @@ def _run(env: Any, mode: str, alert: Any) -> int:
         print(json.dumps(status(ex, mode, cfg, home), indent=1))
         return 0
     if args == ["testnet-flatten"]:
-        return max(testnet_flatten(ex, mode, market(c)) for c in cfg.coins)
+        return each_coin(cfg.coins, lambda m: testnet_flatten(ex, mode, m))
     if args[:1] == ["testnet-cycle"]:
         chosen = [a.upper() for a in args[1:]] or list(cfg.coins)
         if not set(chosen) <= set(cfg.coins):
             print(f"refused: {chosen[0]} is not in COINS ({','.join(cfg.coins)})")
             return 2
-        return max(testnet_cycle(ex, mode, home, alert, market(c)) for c in chosen)
+        return each_coin(chosen, lambda m: testnet_cycle(ex, mode, home, alert, m))
     bot = Bot(ex, home, Decimal(env["START_EQUITY"]), alert, cfg)
     if sys.argv[1:] == ["resume"]:
         print(bot.resume())
@@ -1060,8 +1075,8 @@ def _run(env: Any, mode: str, alert: Any) -> int:
         bot.log("ERROR", error=e)
         return 1
     if time.gmtime().tm_hour in SUMMARY_HOURS_UTC:
-        try:
-            alert(summary(ex, mode, result, cfg.coins))
+        try:  # the state after the step: an exit-only coin is still listed (MC4-F-1)
+            alert(summary(ex, mode, result, cfg, bot.state()))
         except Exception as e:  # a summary bug never fails a good step
             print(f"summary failed: {type(e).__name__}", file=sys.stderr)
     return 0
@@ -1081,14 +1096,20 @@ def status(ex: Binance, mode: str, cfg: Config, home: Path) -> dict[str, Any]:
     of ALL symbols, so a foreign order anywhere is seen (MC3-F-5). Reads the
     state file without saving it: status takes no lock and changes nothing."""
     path = home / "state" / "state.json"
-    st = migrate(json.loads(path.read_text())) if path.exists() else {}
+    st: dict[str, Any] = {}
+    state_error = None
+    try:  # a broken file must not hide balances and orders (MC4-F-2)
+        st = migrate(json.loads(path.read_text())) if path.exists() else {}
+    except (OSError, ValueError, TraderError) as e:
+        state_error = f"{type(e).__name__}: {e}"
     every, prices, bal = ex.open_orders(), ex.prices(), ex.balances()
     value = bal.get(QUOTE, Decimal(0))
     coins: dict[str, Any] = {}
     for sym, may_buy in managed(cfg.coins, st, every).items():
         m = market(sym[: -len(QUOTE)])  # managed() returns USDT pairs only
         held, price = bal.get(m.base, Decimal(0)), prices.get(m.symbol)
-        row: dict[str, Any] = {"held": plain(held), "price": plain(price) if price else None, "may_buy": may_buy}
+        row: dict[str, Any] = {"held": plain(held), "price": plain(price) if price else None, "may_buy": may_buy,
+                               "trade_recorded": st.get("pos", {}).get(m.symbol)}  # MC4-F-3  # fmt: skip
         value += held * (price or 0)
         if may_buy:
             try:  # MC3-F-2: stale candles (a halt) must not hide balances and orders
@@ -1097,22 +1118,29 @@ def status(ex: Binance, mode: str, cfg: Config, home: Path) -> dict[str, Any]:
             except TraderError as e:
                 row |= {"buy_signal": None, "signal_error": str(e)}
         coins[m.base] = row
-    return {"mode": mode, "usdt": plain(bal.get(QUOTE, 0)), "account_value_usdt": f"{value:.2f}",
+    return {"mode": mode, "state_file": str(path), "state_found": path.exists(), "state_error": state_error,
+            "usdt": plain(bal.get(QUOTE, 0)), "account_value_usdt": f"{value:.2f}",
             "max_open_trades": cfg.max_open, "coins": coins, "pending": st.get("pending", []),
             "block": st.get("block"), "open_orders_all_symbols": every}  # fmt: skip
 
 
-def summary(ex: Binance, mode: str, result: str, coins: tuple[str, ...] = (BTC.base,)) -> str:
+def summary(ex: Binance, mode: str, result: str, cfg: Config = Config((BTC.base,), 1),
+            st: dict[str, Any] | None = None) -> str:  # fmt: skip
     """The thrice-daily "I am alive" message, one line per coin held. Never
-    raises: a summary failure must not turn a good step into an error."""
+    raises, whatever the error (MC4-F-10): a summary failure must not turn a
+    good step into an error, and the hour still gets its message."""
     try:
-        bal, prices, every = ex.balances(), ex.prices(), ex.open_orders()
-    except TraderError as e:
+        return _summary(ex, mode, result, cfg, st or {})
+    except Exception as e:
         return f"Trader check ({mode}): alive. Last step: {result}. Balances unavailable: {type(e).__name__}"
+
+
+def _summary(ex: Binance, mode: str, result: str, cfg: Config, st: dict[str, Any]) -> str:
+    bal, prices, every = ex.balances(), ex.prices(), ex.open_orders()
     usdt = bal.get(QUOTE, Decimal(0))
-    value, trades = usdt, []
+    value, trades, leftovers = usdt, [], []
     dust = Decimal(5)  # shortcut: fixed ~min notional, alert text only; read NOTIONAL if it ever matters
-    for sym in managed(coins, {}, every):
+    for sym in managed(cfg.coins, st, every):
         m = market(sym[: -len(QUOTE)])
         coin, price = bal.get(m.base, Decimal(0)), prices.get(m.symbol)
         orders = classify([o for o in every if o.get("symbol") == m.symbol])
@@ -1127,8 +1155,14 @@ def summary(ex: Binance, mode: str, result: str, coins: tuple[str, ...] = (BTC.b
                           f"stop {plain(legs['STOP_LOSS']['stopPrice'])}")  # fmt: skip
         elif orders.ours or coin * price >= dust:
             trades.append(f"WARNING: {plain(coin)} {m.base} held without complete exit orders. Check Binance.")
-    return "\n".join([f"Trader check ({mode}): alive.", f"Last step: {result}",
-                      f"Account: {value:.2f} USDT ({usdt:.2f} USDT + coins)", *(trades or ["No open trade."])])
+        elif coin > 0:  # owner decision Q8: leftovers are listed (MC4-F-6)
+            leftovers.append(f"{plain(coin)} {m.base}")
+    lines = [f"Trader check ({mode}): alive.", f"Last step: {result}",
+             f"Account: {value:.2f} USDT ({usdt:.2f} USDT + coins)",
+             f"Open trades: {len(trades)} of max {cfg.max_open}", *trades]  # fmt: skip
+    if leftovers:
+        lines.append(f"Small leftovers: {', '.join(leftovers)}")
+    return "\n".join(lines)
 
 
 if __name__ == "__main__":
