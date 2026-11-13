@@ -1,5 +1,5 @@
 [Unit]
-Description=Small BTCUSDT trader, one hourly step (separate from aqt-paper)
+Description=Small USDT spot trader (listed coins), one hourly step (separate from aqt-paper)
 After=network-online.target
 Wants=network-online.target
 
@@ -18,8 +18,8 @@ PrivateTmp=true
 # systemd creates /var/lib/live-trader owned by User= (LT2-S-5)
 StateDirectory=live-trader
 StateDirectoryMode=0700
-# a hung step (e.g. DNS, not covered by urlopen's timeout) must not hold the lock forever (LT6-SEC-5)
-TimeoutStartSec=15min
+# a hung step (e.g. DNS, not covered by urlopen's timeout) must not hold the lock forever (LT6-SEC-5); 30 min: 10 min entry deadline plus the buy, balance and OCO calls (MC3-F-8)
+TimeoutStartSec=30min
 # cheap hardening, safe for stdlib python3 (LT6-SEC-5)
 PrivateDevices=true
 ProtectKernelTunables=true

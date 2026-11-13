@@ -1,11 +1,13 @@
-"""Small automatic BTCUSDT spot trader (owner's rule, 2026-11-03).
+"""Small automatic USDT spot trader for the coins in COINS (default BTC;
+owner's rule, 2026-11-03, several coins since the multi-coin change).
 
-Rule: once per hour, if the account is flat and the last closed hourly close
-is above its 168-hour simple average, market-buy BTC with 20% of free USDT,
-then immediately place one OCO sell on Binance: take profit +10%
-(LIMIT_MAKER) and stop -5% (STOP_LOSS, a market stop). The exits live on the
-exchange, so the position stays protected if this program or the server
-stops after they are placed.
+Rule: once per hour, the first coin in COINS order with no open trade whose
+last closed hourly close is above its 168-hour simple average is market-bought
+with 20% of free USDT (at most one buy per hour, at most MAX_OPEN_TRADES open,
+coins held at most 50% of the account), then one OCO sell is placed on
+Binance at once: take profit +10% (LIMIT_MAKER) and stop -5% (STOP_LOSS, a
+market stop). The exits live on the exchange, so the position stays protected
+if this program or the server stops after they are placed.
 
 This rule is NOT shown to make money. It only executes it.
 
