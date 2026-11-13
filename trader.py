@@ -28,11 +28,12 @@ Every step, in this order (Sol review LT1-S-1..8):
 Testnet unless MODE=live. Standard library only.
 
 Usage: python trader.py            (one hourly step; run it from a timer)
-       python trader.py status     (print balances, open orders, signal)
+       python trader.py status     (print every coin: balance, price, signal; all open orders)
        python trader.py resume     (allow new trades again after a stop)
        python trader.py clear ID   (after checking Binance: forget order ID)
-       python trader.py testnet-flatten  (testnet only: sell the pre-filled BTC)
-       python trader.py testnet-cycle    (testnet only: buy -> exits -> cancel -> sell)
+       python trader.py testnet-flatten       (testnet only: sell the pre-filled listed coins)
+       python trader.py testnet-cycle [COIN]  (testnet only: buy -> exits -> cancel -> sell;
+                                               every listed coin, or only COIN)
 Anything else is refused. Run as the `trader` user, never as root.
 """
 
@@ -515,7 +516,7 @@ class Bot:
     def log(self, event: str, **data: Any) -> None:
         """Best effort: a log failure never stops protection (LT2-S-3)."""
         rec = {"t": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "event": event,
-               **{k: str(v) for k, v in data.items()}}  # fmt: skip
+               **{k: num(v) if isinstance(v, Decimal) else str(v) for k, v in data.items()}}  # MC1-F-9
         print(json.dumps(rec))
         try:
             self.log_file.parent.mkdir(parents=True, exist_ok=True)
@@ -743,7 +744,7 @@ class Bot:
                 kl = self.ex.klines(m.symbol, SMA_HOURS + 2)
                 go, close, sma = signal(kl, int(time.time() * 1000))  # the clock after the reply
                 if not go:
-                    notes.append(f"{name}close {close} <= SMA168 {sma:.2f}")
+                    notes.append(f"{name}close {close} <= SMA168 {num(sma.quantize(close))}")
                     continue
                 # LT1-S-3: a gate only; the real exits are checked again after the fill.
                 # Whole lots are bought, then the fee: floor first, as the fill will (LT10-F-3),
@@ -875,8 +876,9 @@ class Bot:
                 why = [f"OCO rejected: {err}"]
                 break
             self._done(st, intent, "NEW", Decimal(0), Decimal(0))
-            self.alert(f"Trader holds {e.qty} {m.base} @ {entry:.2f}; "
-                       f"take profit {e.take}, stop {e.stop}.")  # fmt: skip
+            tick = Decimal(f["PRICE_FILTER"]["tickSize"]).normalize()  # MC1-F-9: the coin's own precision
+            self.alert(f"Trader holds {num(e.qty)} {m.base} @ {num(entry.quantize(tick))}; "
+                       f"take profit {num(e.take)}, stop {num(e.stop)}.")  # fmt: skip
             self.log("OCO", qty=e.qty, take=e.take, stop=e.stop, entry=entry)
             return "protected"
         if not why:
@@ -905,22 +907,22 @@ class Bot:
             o = self.ex.market_sell(m.symbol, qty, oid)
         except Ambiguous as err:
             self.log("SELL_UNCLEAR", client_id=oid, error=err)
-            self.alert(f"Trader: emergency sell of {qty} {m.base} unconfirmed ({reason}). "
+            self.alert(f"Trader: emergency sell of {num(qty)} {m.base} unconfirmed ({reason}). "
                        f"Check Binance now.")  # fmt: skip
             return "sell outcome unknown"
         except TraderError as err:
             self._done(st, intent, "REJECTED", Decimal(0), Decimal(0))
-            self.alert(f"Trader: emergency sell of {qty} {m.base} REJECTED ({err}). Check Binance now.")
+            self.alert(f"Trader: emergency sell of {num(qty)} {m.base} REJECTED ({err}). Check Binance now.")
             return "sell rejected"
         if o["status"] not in NOT_FINAL:  # LT4-S-2: else it stays pending
             self._done(st, intent, o["status"], Decimal(o["executedQty"]), Decimal(0))
         self.log("SELL", client_id=oid, qty=qty, status=o["status"],
                  executed=o["executedQty"], reason=reason)  # fmt: skip
         if o["status"] != "FILLED" or Decimal(o["executedQty"]) != qty:  # LT1-S-7
-            self.alert(f"Trader: emergency sell of {qty} {m.base} is {o['status']} "
+            self.alert(f"Trader: emergency sell of {num(qty)} {m.base} is {o['status']} "
                        f"({reason}). Check Binance now.")  # fmt: skip
             return f"sell incomplete ({o['status']})"
-        self.alert(f"Trader sold {qty} {m.base} at market: {reason}. New trades stopped "
+        self.alert(f"Trader sold {num(qty)} {m.base} at market: {reason}. New trades stopped "
                    f"until you run: trader.py resume")  # fmt: skip
         return "closed at market"
 
@@ -945,11 +947,11 @@ def testnet_flatten(ex: Binance, mode: str, m: Market = BTC) -> int:
         return 2
     f = ex.filters(m.symbol)
     qty = floor_to(ex.balances().get(f"{m.base}_free", Decimal(0)), f["LOT_SIZE"]["stepSize"])
-    if qty <= 0:
-        print("nothing to sell")
+    if qty <= 0 or qty * ex.price(m.symbol) < min_notional(f):  # Binance would refuse dust
+        print(f"{m.base}: nothing to sell")
         return 0
     o = ex.market_sell(m.symbol, qty, cid(f"{SELL_ID}flatten-", m.base, 8))
-    print(json.dumps({"sold": o.get("executedQty"), "status": o.get("status"),
+    print(json.dumps({"coin": m.base, "sold": o.get("executedQty"), "status": o.get("status"),
                       "usdt": o.get("cummulativeQuoteQty")}))  # fmt: skip
     return 0
 
@@ -1008,13 +1010,15 @@ def main() -> int:
 
 
 COMMANDS = ([], ["status"], ["testnet-flatten"], ["testnet-cycle"], ["resume"])
+WITH_ARG = ("clear", "testnet-cycle")  # clear ID, testnet-cycle COIN
 
 
 def _run(env: Any, mode: str, alert: Any) -> int:
     args = sys.argv[1:]
-    if args not in COMMANDS and not (len(args) == 2 and args[0] == "clear"):
+    if args not in COMMANDS and not (len(args) == 2 and args[0] in WITH_ARG):
         # LT10-F-4: a typo must never fall through to a real trading step
-        print("unknown command; use: status | resume | clear ID | testnet-flatten | testnet-cycle", file=sys.stderr)
+        print("unknown command; use: status | resume | clear ID | testnet-flatten | testnet-cycle [COIN]",
+              file=sys.stderr)  # fmt: skip
         return 2
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         # LT10-F-5: root would leave state.json unreadable for the bot
@@ -1025,30 +1029,20 @@ def _run(env: Any, mode: str, alert: Any) -> int:
         # real money never runs silent: alerts were found unset on 2026-11-08
         raise TraderError("MODE=live needs TELEGRAM_TOKEN and TELEGRAM_CHAT in the env file")
     cfg = load_config(env)
-    if cfg != Config((BTC.base,), 1):  # removed with S6 (status and summary for all coins)
-        raise TraderError("this version trades BTC only: remove COINS and MAX_OPEN_TRADES "
-                          "from the env file (or set COINS=BTC, MAX_OPEN_TRADES=1)")  # fmt: skip
     os.umask(0o077)  # state and logs readable by the trader user only (LT1-S-10)
     ex = Binance(URLS[mode], env["BINANCE_API_KEY"], env["BINANCE_API_SECRET"])
     home = Path(env.get("TRADER_HOME", Path(__file__).parent))
-    if sys.argv[1:] == ["status"]:
-        m = BTC
-        try:  # MC3-F-2: stale candles (a halt) must not hide balances and orders
-            go, close, sma = signal(ex.klines(m.symbol, SMA_HOURS + 2), int(time.time() * 1000))
-            sig = {"buy_signal": go, "close": str(close), "sma168": f"{sma:.2f}"}
-        except TraderError as e:
-            sig = {"buy_signal": None, "signal_error": str(e)}
-        bal = ex.balances()
-        price = ex.price(m.symbol)
-        mine = {k: str(v) for k, v in bal.items() if k.split("_")[0] in (m.base, QUOTE)}
-        equity = bal.get(QUOTE, Decimal(0)) + bal.get(m.base, Decimal(0)) * price
-        print(json.dumps({"mode": mode, "balances": mine, "usdt_plus_btc_value": f"{equity:.2f}",
-                          "open_orders": ex.open_orders(m.symbol), **sig}, indent=1))  # fmt: skip
+    if args == ["status"]:
+        print(json.dumps(status(ex, mode, cfg, home), indent=1))
         return 0
-    if sys.argv[1:] == ["testnet-flatten"]:
-        return testnet_flatten(ex, mode)
-    if sys.argv[1:] == ["testnet-cycle"]:
-        return testnet_cycle(ex, mode, home, alert)
+    if args == ["testnet-flatten"]:
+        return max(testnet_flatten(ex, mode, market(c)) for c in cfg.coins)
+    if args[:1] == ["testnet-cycle"]:
+        chosen = [a.upper() for a in args[1:]] or list(cfg.coins)
+        if not set(chosen) <= set(cfg.coins):
+            print(f"refused: {chosen[0]} is not in COINS ({','.join(cfg.coins)})")
+            return 2
+        return max(testnet_cycle(ex, mode, home, alert, market(c)) for c in chosen)
     bot = Bot(ex, home, Decimal(env["START_EQUITY"]), alert, cfg)
     if sys.argv[1:] == ["resume"]:
         print(bot.resume())
@@ -1065,7 +1059,7 @@ def _run(env: Any, mode: str, alert: Any) -> int:
         return 1
     if time.gmtime().tm_hour in SUMMARY_HOURS_UTC:
         try:
-            alert(summary(ex, mode, result))
+            alert(summary(ex, mode, result, cfg.coins))
         except Exception as e:  # a summary bug never fails a good step
             print(f"summary failed: {type(e).__name__}", file=sys.stderr)
     return 0
@@ -1074,29 +1068,65 @@ def _run(env: Any, mode: str, alert: Any) -> int:
 SUMMARY_HOURS_UTC = (6, 12, 18)  # owner: three "alive" messages a day (UTC; local time shifts with DST)
 
 
-def summary(ex: Binance, mode: str, result: str, m: Market = BTC) -> str:
-    """The thrice-daily "I am alive" message. Never raises: a summary failure
-    must not turn a good step into an error."""
+def plain(x: Any) -> str:
+    """A Binance number for people: no trailing zeros, no exponent (MC1-F-9)."""
+    return num(Decimal(x).normalize())
+
+
+def status(ex: Binance, mode: str, cfg: Config, home: Path) -> dict[str, Any]:
+    """What `trader.py status` prints: every coin the bot looks after (listed,
+    recorded in the state or with an order of this bot) and the open orders
+    of ALL symbols, so a foreign order anywhere is seen (MC3-F-5). Reads the
+    state file without saving it: status takes no lock and changes nothing."""
+    path = home / "state" / "state.json"
+    st = migrate(json.loads(path.read_text())) if path.exists() else {}
+    every, prices, bal = ex.open_orders(), ex.prices(), ex.balances()
+    value = bal.get(QUOTE, Decimal(0))
+    coins: dict[str, Any] = {}
+    for sym, may_buy in managed(cfg.coins, st, every).items():
+        m = market(sym[: -len(QUOTE)])  # managed() returns USDT pairs only
+        held, price = bal.get(m.base, Decimal(0)), prices.get(m.symbol)
+        row: dict[str, Any] = {"held": plain(held), "price": plain(price) if price else None, "may_buy": may_buy}
+        value += held * (price or 0)
+        if may_buy:
+            try:  # MC3-F-2: stale candles (a halt) must not hide balances and orders
+                go, close, sma = signal(ex.klines(m.symbol, SMA_HOURS + 2), int(time.time() * 1000))
+                row |= {"buy_signal": go, "close": plain(close), "sma168": plain(sma.quantize(close))}
+            except TraderError as e:
+                row |= {"buy_signal": None, "signal_error": str(e)}
+        coins[m.base] = row
+    return {"mode": mode, "usdt": plain(bal.get(QUOTE, 0)), "account_value_usdt": f"{value:.2f}",
+            "max_open_trades": cfg.max_open, "coins": coins, "pending": st.get("pending", []),
+            "block": st.get("block"), "open_orders_all_symbols": every}  # fmt: skip
+
+
+def summary(ex: Binance, mode: str, result: str, coins: tuple[str, ...] = (BTC.base,)) -> str:
+    """The thrice-daily "I am alive" message, one line per coin held. Never
+    raises: a summary failure must not turn a good step into an error."""
     try:
-        bal = ex.balances()
-        price = ex.price(m.symbol)
-        orders = classify(ex.open_orders(m.symbol))
+        bal, prices, every = ex.balances(), ex.prices(), ex.open_orders()
     except TraderError as e:
         return f"Trader check ({mode}): alive. Last step: {result}. Balances unavailable: {type(e).__name__}"
-    usdt, coin = bal.get(QUOTE, Decimal(0)), bal.get(m.base, Decimal(0))
-    lines = [f"Trader check ({mode}): alive.", f"Last step: {result}",
-             f"Account: {usdt + coin * price:.2f} USDT ({usdt:.2f} USDT + {coin:f} {m.base}); "
-             f"{m.base} {price:.2f}"]  # fmt: skip
+    usdt = bal.get(QUOTE, Decimal(0))
+    value, trades = usdt, []
     dust = Decimal(5)  # shortcut: fixed ~min notional, alert text only; read NOTIONAL if it ever matters
-    if orders.pair_qty is not None and (coin - orders.pair_qty) * price < dust:  # LT9-R-1: complete and covering
-        legs = {o["type"]: o for o in orders.ours}
-        lines.append(f"Open trade: take profit {Decimal(legs['LIMIT_MAKER']['price']):.2f}, "
-                     f"stop {Decimal(legs['STOP_LOSS']['stopPrice']):.2f}")  # fmt: skip
-    elif orders.ours or coin * price >= dust:
-        lines.append(f"WARNING: {m.base} held without complete exit orders. Check Binance.")
-    else:
-        lines.append("No open trade.")
-    return "\n".join(lines)
+    for sym in managed(coins, {}, every):
+        m = market(sym[: -len(QUOTE)])
+        coin, price = bal.get(m.base, Decimal(0)), prices.get(m.symbol)
+        orders = classify([o for o in every if o.get("symbol") == m.symbol])
+        if price is None:
+            if coin or orders.ours:
+                trades.append(f"WARNING: {plain(coin)} {m.base} has no price now. Check Binance.")
+            continue
+        value += coin * price
+        if orders.pair_qty is not None and (coin - orders.pair_qty) * price < dust:  # LT9-R-1: complete, covering
+            legs = {o["type"]: o for o in orders.ours}
+            trades.append(f"{m.base}: {plain(coin)} held, take profit {plain(legs['LIMIT_MAKER']['price'])}, "
+                          f"stop {plain(legs['STOP_LOSS']['stopPrice'])}")  # fmt: skip
+        elif orders.ours or coin * price >= dust:
+            trades.append(f"WARNING: {plain(coin)} {m.base} held without complete exit orders. Check Binance.")
+    return "\n".join([f"Trader check ({mode}): alive.", f"Last step: {result}",
+                      f"Account: {value:.2f} USDT ({usdt:.2f} USDT + coins)", *(trades or ["No open trade."])])
 
 
 if __name__ == "__main__":
