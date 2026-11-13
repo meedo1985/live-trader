@@ -53,6 +53,7 @@ class Fake:
         self.reply_status = ""  # a non-final status in the order reply (LT4-S-2)
         self.symbols: set[str] = set()  # every symbol the bot asked about
         self.status = "TRADING"  # the pair's exchangeInfo status
+        self.f: dict[str, Any] = FILTERS  # this pair's filters (MC3-F-4: XRP has its own step and tick)
 
     def see(self, symbol: str) -> None:
         self.symbols.add(symbol)
@@ -60,7 +61,7 @@ class Fake:
 
     def filters(self, symbol: str) -> dict[str, Any]:
         self.see(symbol)
-        return {**FILTERS, "SYMBOL": {**FILTERS["SYMBOL"], "status": self.status}}
+        return {**self.f, "SYMBOL": {**self.f["SYMBOL"], "status": self.status}}
 
     def price(self, symbol: str) -> Decimal:
         self.see(symbol)
@@ -97,7 +98,7 @@ class Fake:
         self.calls.append(("buy", quote))
         if self.buy_fails:
             raise t.TraderError("HTTP 400 rejected")
-        qty = t.floor_to(quote / self.p, "0.00001")
+        qty = t.floor_to(quote / self.p, self.f["LOT_SIZE"]["stepSize"])
         self.bal["USDT"] -= qty * self.p
         self.bal[self.base] += qty * Decimal("0.999")  # 0.1% fee taken in BTC
         self.placed[cid] = {"status": "FILLED", "executedQty": str(qty),
@@ -1648,3 +1649,163 @@ def test_slow_step_buys_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     out = bot(tmp_path, ex).step()
     assert out.startswith("flat; step took") and out.endswith("no new trade")
     assert ex.calls == []
+
+
+# --- MC3 repairs (Fable review of S4-S5 at 9f0b28e) -----------------------------
+
+
+def test_unpriced_dust_neither_alerts_nor_blocks(tmp_path: Path) -> None:
+    """MC3-F-1 (a): a cent of a coin missing from the price list is not a holding."""
+    ex = two(btc="0.00001")
+    ex.gone.add("BTCUSDT")
+    b = mbot(tmp_path, ex, ("BTC", "ETH"))
+    assert b.step() == "protected"
+    assert kinds(ex.c["ETHUSDT"]) == ["buy", "oco"] and kinds(ex.c["BTCUSDT"]) == []
+    assert not any("cannot protect" in a for a in b.alerts)  # type: ignore[attr-defined]
+
+
+def test_unpriced_held_coin_never_sets_a_false_halt(tmp_path: Path) -> None:
+    """MC3-F-1 (b): a protected coin without a price is not counted as 0."""
+    ex = two(eth="0.005")
+    b = mbot(tmp_path, ex, ("BTC", "ETH"))
+    b.cfg = t.Config(b.cfg.coins, 2)
+    assert b.step() == "protected"  # ETH protected, pos recorded
+    ex.gone.add("ETHUSDT")
+    ex.bal["USDT"] = Decimal("39")  # without ETH the account looks like 39 < 80% of 50
+    out = b.step()
+    assert out == "1 of 2 trades open; cannot value the account (ETH has no price), no new trade"
+    assert "block" not in b.state() and kinds(ex.c["BTCUSDT"]) == []
+
+
+def test_status_survives_stale_candles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                       capsys: pytest.CaptureFixture[str]) -> None:  # fmt: skip
+    """MC3-F-2: during a halt the owner still sees balances and orders."""
+    ex = Fake()
+    monkeypatch.setattr(ex, "klines", lambda s, n: candles(ex.closes, int(time.time() * 1000) - 3 * t.HOUR_MS))
+    monkeypatch.setattr(t, "Binance", lambda *a: ex)
+    monkeypatch.setattr(t.sys, "argv", ["trader.py", "status"])
+    env = {"BINANCE_API_KEY": "k", "BINANCE_API_SECRET": "s", "START_EQUITY": "50", "TRADER_HOME": str(tmp_path)}
+    assert t._run(env, "testnet", print) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["buy_signal"] is None and "min old" in out["signal_error"] and out["balances"]["USDT"] == "50"
+
+
+def test_gate_error_skips_only_that_coin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """MC3-F-3."""
+    ex = two()
+
+    def limited(symbol: str) -> Decimal:
+        raise t.TraderError("HTTP 429")
+
+    monkeypatch.setattr(ex.c["BTCUSDT"], "avg_price", limited)
+    b = mbot(tmp_path, ex, ("BTC", "ETH"))
+    assert b.step() == "protected"
+    assert kinds(ex.c["ETHUSDT"]) == ["buy", "oco"]
+    assert any("skipped: BTC: HTTP 429" in a for a in b.alerts)  # type: ignore[attr-defined]
+
+
+def legacy_oco(f: Fake, qty: str) -> None:
+    """A complete OCO of this bot, already open (as Binance shows it)."""
+    q = Decimal(qty)
+    f.bal[f.base] -= q
+    f.locked += q
+    f.orders = [{**Fake.leg("LIMIT_MAKER", f"lt-tp-{f.base}-a", q, symbol=f"{f.base}USDT"), "price": "1"},
+                {**Fake.leg("STOP_LOSS", f"lt-sl-{f.base}-a", q, symbol=f"{f.base}USDT"), "stopPrice": "1"}]
+
+
+def test_coin_in_a_trade_without_a_record_is_not_bought_again(tmp_path: Path) -> None:
+    """MC3-F-4 (mutant M13): no `pos` entry, but its value says it is in a trade."""
+    ex = two(btc="0.0001")
+    legacy_oco(ex.c["BTCUSDT"], "0.0001")
+    b = mbot(tmp_path, ex, ("BTC", "ETH"))
+    b.cfg = t.Config(b.cfg.coins, 2)
+    assert b.step() == "protected"
+    assert kinds(ex.c["BTCUSDT"]) == [] and kinds(ex.c["ETHUSDT"]) == ["buy", "oco"]
+
+
+def test_recorded_trade_worth_little_is_not_bought_again(tmp_path: Path) -> None:
+    """MC3-F-4 (mutant M14): its value fell below the minimum, but `pos` says it is in a trade."""
+    ex = two(btc="0.00004")  # 4 USDT under its OCO
+    legacy_oco(ex.c["BTCUSDT"], "0.00004")
+    b = mbot(tmp_path, ex, ("BTC", "ETH"))
+    b.cfg = t.Config(b.cfg.coins, 2)
+    b.save({"v": 2, "pending": [], "pos": {"BTCUSDT": {"entry": "125000"}}})
+    assert b.step() == "protected"
+    assert kinds(ex.c["BTCUSDT"]) == [] and kinds(ex.c["ETHUSDT"]) == ["buy", "oco"]
+
+
+def test_deadline_counts_from_the_start_of_the_step(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """MC3-F-4 (mutant M22): slow reads early in the step count too."""
+    clock = [0.0]
+    monkeypatch.setattr(t.time, "monotonic", lambda: clock[0])
+    ex = Fake()
+    slow = ex.prices
+
+    def prices() -> dict[str, Decimal]:
+        clock[0] += t.ENTRY_DEADLINE_S + 1
+        return slow()
+
+    monkeypatch.setattr(ex, "prices", prices)
+    assert bot(tmp_path, ex).step().endswith("no new trade") and ex.calls == []
+
+
+def test_halted_coin_with_only_dust_is_ignored(tmp_path: Path) -> None:
+    """MC3-F-4 (mutant M30): a priced halted coin worth less than the minimum is no holding."""
+    ex = two(btc="0.00001")
+    ex.c["BTCUSDT"].status = "BREAK"
+    b = mbot(tmp_path, ex, ("BTC", "ETH"))
+    assert b.step() == "protected"
+    assert kinds(ex.c["ETHUSDT"]) == ["buy", "oco"] and b.alerts and "cannot" not in b.alerts[0]  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("method", ["oco_sell", "cancel"])
+def test_order_crash_on_one_coin_still_protects_another(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                         method: str) -> None:  # fmt: skip
+    ex = two(btc="0.0001", eth="0.005")
+    ex.c["BTCUSDT"].orders = [Fake.leg("LIMIT_MAKER", "lt-tp-BTC-a", Decimal("0.0001"), executed="0.00005")]
+
+    def crash(*a: Any) -> Any:
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(ex.c["BTCUSDT"], method, crash)
+    if method == "oco_sell":
+        ex.c["BTCUSDT"].orders = []
+    with pytest.raises(RuntimeError):
+        mbot(tmp_path, ex, ("BTC", "ETH")).step()
+    assert kinds(ex.c["ETHUSDT"]) == ["oco"]
+
+
+def test_block_still_protects_every_coin(tmp_path: Path) -> None:
+    ex = two(btc="0.0001", eth="0.005")
+    b = mbot(tmp_path, ex, ("BTC", "ETH"))
+    b.save({"v": 2, "pending": [], "pos": {}, "block": "protection failed: x"})
+    assert b.step() == "BTCUSDT: protected; ETHUSDT: protected"
+    assert b.state()["block"] == "protection failed: x"
+
+
+def test_exposure_cap_alone(tmp_path: Path) -> None:
+    ex = two(btc="0.0003", usdt="20")  # 30 USDT of BTC + 4 USDT new > 50% of 50
+    legacy_oco(ex.c["BTCUSDT"], "0.0003")
+    b = mbot(tmp_path, ex, ("BTC", "ETH"))
+    b.cfg = t.Config(b.cfg.coins, 3)
+    assert b.step() == "1 of 3 trades open; coins 30.00 + 4.00 USDT would exceed 50% of 50.00"
+    assert kinds(ex.c["ETHUSDT"]) == []
+
+
+XRP_FILTERS = {  # BINANCE_CHECK_MULTI_C050A3A.md
+    "PRICE_FILTER": {"minPrice": "0.0001", "maxPrice": "10000", "tickSize": "0.00010000"},
+    "LOT_SIZE": {"minQty": "0.10000000", "maxQty": "9222449", "stepSize": "0.10000000"},
+    "NOTIONAL": {"minNotional": "5.00000000", "maxNotional": "9000000"},
+    "PERCENT_PRICE_BY_SIDE": {"askMultiplierUp": "2", "askMultiplierDown": "0.8"},
+    "SYMBOL": {"status": "TRADING", "ocoAllowed": True},
+}
+
+
+def test_xrp_trade_uses_its_own_step_and_tick(tmp_path: Path) -> None:
+    """MC3-F-4: XRP's lot (0.1) and tick (0.0001), not BTC's."""
+    ex = Fake(price="1.0314", base="XRP")
+    ex.f = XRP_FILTERS
+    ex.closes = [0.9] * 168 + [1.0314, 1.04]
+    b = t.Bot(ex, tmp_path, Decimal(50), print, t.Config(("XRP",), 1))  # type: ignore[arg-type]
+    assert b.step() == "protected"
+    assert ex.calls[1] == ("oco", Decimal("9.5"), Decimal("1.1345"), Decimal("0.9799"))

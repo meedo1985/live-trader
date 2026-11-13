@@ -632,6 +632,8 @@ class Bot:
             self.alert(f"Trader paused: open orders not placed by this bot ({', '.join(paused)}). "
                        f"Check Binance; no action taken there.")  # fmt: skip
         if crash:
+            if errors:  # MC3-F-6: the crash alert names only the crash; keep the others in the log
+                self.log("ERROR", error="; ".join(errors))
             raise crash
         if errors:
             raise TraderError("; ".join(errors))
@@ -658,8 +660,10 @@ class Bot:
         free = bal.get(f"{m.base}_free", Decimal(0))
         if price is None or not tradable(f):  # halted or delisted: Binance would refuse any order
             total = bal.get(m.base, Decimal(0))
-            if not orders.ours and (total * price < min_notional(f) if price else total == 0):
-                return None  # nothing held here; this coin is simply not bought
+            # nothing held here (no order, and dust or, without a price, no recorded
+            # trade: MC3-F-1): this coin is simply not bought
+            if not orders.ours and (total * price < min_notional(f) if price else m.symbol not in st["pos"]):
+                return None
             if orders.pair_qty is not None:
                 return f"{m.base} not trading now; {PROTECTED}"
             self.alert(f"Trader cannot protect {total} {m.base} now: {m.symbol} is not trading. Check Binance.")
@@ -707,6 +711,9 @@ class Bot:
             return f"{head}; STOP file present, no new trades"
         # the whole account: USDT plus every coin the bot looks after, at its last price
         coins = [m for m in map(pair, fs) if m]
+        unpriced = [m.base for m in coins if m.symbol not in prices and m.symbol in st["pos"]]  # dust: ignored
+        if unpriced:  # MC3-F-1: counting it as 0 could set a false 80% halt
+            return f"{head}; cannot value the account ({', '.join(unpriced)} has no price), no new trade"
         usdt = bal.get(QUOTE, Decimal(0))
         equity = usdt + sum((bal.get(m.base, Decimal(0)) * prices.get(m.symbol, Decimal(0)) for m in coins),
                             Decimal(0))  # fmt: skip
@@ -727,25 +734,26 @@ class Bot:
             m = market(base)
             name = f"{base} " if many else ""
             f, price = fs[m.symbol], prices.get(m.symbol)
-            if out_of_list := (price is None or not can_buy(f)):
+            if price is None or not can_buy(f):
                 notes.append(f"{base} not trading")
-            if out_of_list or self._holds(m, bal, price, f, st):
+                continue
+            if self._holds(m, bal, price, f, st):
                 continue  # a coin already in a trade is never bought again
-            try:
+            try:  # every read for this coin: an error skips this coin only (MC3-F-3), reported below
                 kl = self.ex.klines(m.symbol, SMA_HOURS + 2)
                 go, close, sma = signal(kl, int(time.time() * 1000))  # the clock after the reply
-            except TraderError as e:  # skip this coin only; reported below
+                if not go:
+                    notes.append(f"{name}close {close} <= SMA168 {sma:.2f}")
+                    continue
+                # LT1-S-3: a gate only; the real exits are checked again after the fill.
+                # Whole lots are bought, then the fee: floor first, as the fill will (LT10-F-3),
+                # and one lot fewer: the market buy fills at the ask, maybe above `price` (LT11-F-1)
+                step = f["LOT_SIZE"]["stepSize"]
+                guess = exits(price, (floor_to(spend / price, step) - Decimal(step)) * (1 - FEE_MARGIN), f)
+                why = problems(guess, f, price, self.ex.avg_price(m.symbol))
+            except TraderError as e:
                 errors.append(f"{base}: {e}")
                 continue
-            if not go:
-                notes.append(f"{name}close {close} <= SMA168 {sma:.2f}")
-                continue
-            # LT1-S-3: a gate only; the real exits are checked again after the fill.
-            # Whole lots are bought, then the fee: floor first, as the fill will (LT10-F-3),
-            # and one lot fewer: the market buy fills at the ask, maybe above `price` (LT11-F-1)
-            step = f["LOT_SIZE"]["stepSize"]
-            guess = exits(price, (floor_to(spend / price, step) - Decimal(step)) * (1 - FEE_MARGIN), f)
-            why = problems(guess, f, price, self.ex.avg_price(m.symbol))
             if why:
                 notes.append(f"{name}a {spend} USDT trade could not be protected: {'; '.join(why)}")
                 continue
@@ -757,7 +765,7 @@ class Bot:
             return self._buy(st, m, f, price, spend)
         if errors:  # never silent: a coin that could not be checked is an error
             raise TraderError("; ".join(errors))
-        return f"{head}; {'; '.join(notes)}; equity {equity:.2f}"
+        return "; ".join([head, *notes, f"equity {equity:.2f}"])  # no empty part when every coin is held (MC3-F-7)
 
     @staticmethod
     def _holds(m: Market, bal: dict[str, Decimal], price: Decimal, f: dict[str, dict[str, Any]],
@@ -1025,14 +1033,17 @@ def _run(env: Any, mode: str, alert: Any) -> int:
     home = Path(env.get("TRADER_HOME", Path(__file__).parent))
     if sys.argv[1:] == ["status"]:
         m = BTC
-        go, close, sma = signal(ex.klines(m.symbol, SMA_HOURS + 2), int(time.time() * 1000))
+        try:  # MC3-F-2: stale candles (a halt) must not hide balances and orders
+            go, close, sma = signal(ex.klines(m.symbol, SMA_HOURS + 2), int(time.time() * 1000))
+            sig = {"buy_signal": go, "close": str(close), "sma168": f"{sma:.2f}"}
+        except TraderError as e:
+            sig = {"buy_signal": None, "signal_error": str(e)}
         bal = ex.balances()
         price = ex.price(m.symbol)
         mine = {k: str(v) for k, v in bal.items() if k.split("_")[0] in (m.base, QUOTE)}
         equity = bal.get(QUOTE, Decimal(0)) + bal.get(m.base, Decimal(0)) * price
         print(json.dumps({"mode": mode, "balances": mine, "usdt_plus_btc_value": f"{equity:.2f}",
-                          "open_orders": ex.open_orders(m.symbol), "buy_signal": go,
-                          "close": str(close), "sma168": f"{sma:.2f}"}, indent=1))  # fmt: skip
+                          "open_orders": ex.open_orders(m.symbol), **sig}, indent=1))  # fmt: skip
         return 0
     if sys.argv[1:] == ["testnet-flatten"]:
         return testnet_flatten(ex, mode)
