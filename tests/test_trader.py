@@ -1004,7 +1004,7 @@ def test_summary_bug_never_fails_a_good_step(tmp_path: Path, monkeypatch: pytest
 
     monkeypatch.setattr(t, "summary", broken)
     code, alerts = _run_at(6, tmp_path, monkeypatch)
-    assert code == 0 and not any("alive" in a for a in alerts)
+    assert code == 0 and alerts[-1] == "Trader check (testnet): alive, but the summary failed: KeyError"  # MC5-F-5
 
 
 # --- multi-coin S1: the symbol is passed through, behaviour unchanged ----------
@@ -2044,3 +2044,53 @@ def test_low_priced_coin_texts_use_plain_numbers(tmp_path: Path) -> None:
     ex.orders, ex.locked, ex.bal["XRP"] = [], Decimal(0), Decimal("25")
     b._sell_all(st, t.market("XRP"), Decimal("25"), ex.f, Decimal(100), "test")
     assert "sold 20 XRP" in alerts[-1] and "E+" not in " ".join(alerts)
+
+
+# --- MC5 repairs (Fable re-check at 7cfff33) ------------------------------------
+
+
+def test_cycle_with_a_sale_not_filled_fails(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """MC5-F-2 and the coin named in the line (MC5-F-6)."""
+    ex = Fake(base="ETH", price="2000")
+    ex.sell_partial = True  # the final sale EXPIRED half filled
+    assert t.testnet_cycle(ex, "testnet", tmp_path, print, t.market("ETH")) == 1  # type: ignore[arg-type]
+    assert "ETH: CYCLE FAILED" in capsys.readouterr().out
+
+
+def test_cycle_refusal_names_the_coin(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    ex = Fake(base="SOL", price="150")
+    ex.orders = [{"clientOrderId": "web_1"}]
+    assert t.testnet_cycle(ex, "testnet", tmp_path, print, t.market("SOL")) == 2  # type: ignore[arg-type]
+    assert "SOL: refused: open orders exist" in capsys.readouterr().out
+
+
+def test_each_coin_lets_a_crash_through() -> None:
+    """Only TraderError is per coin; a bug still reaches main's crash alert."""
+    def run(m: t.Market) -> int:
+        raise RuntimeError("bug")
+
+    with pytest.raises(RuntimeError):
+        t.each_coin(["BTC", "ETH"], run)
+
+
+def test_status_names_its_state_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                     capsys: pytest.CaptureFixture[str]) -> None:  # fmt: skip
+    out = _status(Fake(), tmp_path, monkeypatch, capsys)
+    assert out["state_file"] == str(tmp_path / "state" / "state.json") and out["state_found"] is False
+
+
+@pytest.mark.parametrize("text", ['{"v": 2, "pending": [1]}', '{"v": 2, "pos": 5}'])
+def test_status_survives_valid_json_of_the_wrong_shape(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                       capsys: pytest.CaptureFixture[str], text: str) -> None:  # fmt: skip
+    """MC5-F-4."""
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "state.json").write_text(text)
+    out = _status(Fake(), tmp_path, monkeypatch, capsys)
+    assert out["state_error"] and out["state_found"] is True and out["usdt"] == "50"
+
+
+def test_status_survives_an_unreadable_state_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                  capsys: pytest.CaptureFixture[str]) -> None:  # fmt: skip
+    (tmp_path / "state" / "state.json").mkdir(parents=True)  # a folder where the file should be: OSError
+    out = _status(Fake(), tmp_path, monkeypatch, capsys)
+    assert out["state_error"].startswith(("IsADirectoryError", "PermissionError"))

@@ -532,8 +532,9 @@ class Bot:
     def state(self) -> dict[str, Any]:
         """The state, always in the current layout. An older or mixed file is
         copied aside first, then saved in the new layout at once, so the file
-        on disk is v2 after the first step (MC1-F-1). Every caller holds the
-        step's lock (step, resume, clear)."""
+        on disk is v2 after the first step (MC1-F-1). Step, resume and
+        clear hold the step's lock; the summary reads it after the step,
+        when the file is already v2 and nothing is written."""
         if not self.state_file.exists():
             return migrate({"v": STATE_V})
         text = self.state_file.read_text()
@@ -991,7 +992,7 @@ def testnet_cycle(ex: Binance, mode: str, home: Path, alert: Any, m: Market = BT
             if seen.ours:
                 ex.cancel(m.symbol, seen.ours[0]["clientOrderId"])
                 time.sleep(RECHECK_S)  # let Binance unlock the coins before selling them
-            testnet_flatten(ex, mode, m)
+            ok = testnet_flatten(ex, mode, m) == 0 and ok  # MC5-F-2: a sale not FILLED is a failed cycle
             print(f"{m.base}: CYCLE OK" if ok else f"{m.base}: CYCLE FAILED", "- now run: trader.py status")
         return 0 if ok else 1
 
@@ -1004,7 +1005,7 @@ def each_coin(coins: Iterable[str], run: Callable[[Market], int]) -> int:
         try:
             code = max(code, run(market(c)))
         except TraderError as e:
-            print(f"{c}: error: {e}")
+            print(f"{c}: error: {e} (something may be left on Binance; run: trader.py status)")  # MC5-F-3
             code = max(code, 1)
     return code
 
@@ -1079,6 +1080,7 @@ def _run(env: Any, mode: str, alert: Any) -> int:
             alert(summary(ex, mode, result, cfg, bot.state()))
         except Exception as e:  # a summary bug never fails a good step
             print(f"summary failed: {type(e).__name__}", file=sys.stderr)
+            alert(f"Trader check ({mode}): alive, but the summary failed: {type(e).__name__}")  # MC5-F-5
     return 0
 
 
@@ -1100,7 +1102,8 @@ def status(ex: Binance, mode: str, cfg: Config, home: Path) -> dict[str, Any]:
     state_error = None
     try:  # a broken file must not hide balances and orders (MC4-F-2)
         st = migrate(json.loads(path.read_text())) if path.exists() else {}
-    except (OSError, ValueError, TraderError) as e:
+        managed(cfg.coins, st, [])  # the shape the coin list needs, checked inside the try
+    except Exception as e:  # MC5-F-4: any broken content, also valid JSON of the wrong shape
         state_error = f"{type(e).__name__}: {e}"
     every, prices, bal = ex.open_orders(), ex.prices(), ex.balances()
     value = bal.get(QUOTE, Decimal(0))

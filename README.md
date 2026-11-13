@@ -59,9 +59,11 @@ money you can afford to lose. Start: about $50.
   state file (MC3-F-10). Never edit that file by hand with an editor: a typo
   stops every step before any protection. Use exactly (replace XRP):
   `sudo systemctl stop live-trader.timer`, wait until
-  `systemctl is-active live-trader.service` says `inactive`, then
+  `systemctl is-active live-trader.service` no longer says `activating`
+  (`inactive` or `failed` are both fine), then
   `sudo -u trader python3 -c 'import json,sys; p="/var/lib/live-trader/state/state.json"; d=json.load(open(p)); d["pos"].pop(sys.argv[1]+"USDT"); json.dump(d,open(p,"w"))' XRP`,
-  run `status` (no `state_error`), then `sudo systemctl start live-trader.timer`.
+  run `status` (`"state_error": null`), then `sudo systemctl start live-trader.timer`.
+  (The write is not atomic; that is why the timer must be stopped first.)
 - A step slower than 10 minutes buys nothing (prices too old). systemd stops a
   hung step after 30 minutes.
 - **When it is not sure, it asks you.** An order whose outcome is uncertain
@@ -155,7 +157,8 @@ real state.
   protected until their trades close; nothing new is bought there.
 - **Older code** (01fc213, the last BTC-only version the server ran):
   1. stop the timer and wait until `systemctl is-active live-trader.service`
-     says `inactive` (a step at minute 02 could still buy);
+     no longer says `activating` (`inactive` or `failed`; a step at minute 02
+     could still buy);
   2. run `status`: go on only with no coin held, no pending order and no
      `block` (a stop reason would be lost; if there is one, clear its cause
      first or keep a `STOP` file in place);
