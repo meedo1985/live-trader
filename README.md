@@ -10,6 +10,12 @@ whose last closed hourly close is above its 168-hour average is bought with
 -5% (market stop). At most one new buy per hour, at most `MAX_OPEN_TRADES`
 trades open (code ceiling 3).
 
+**BTC check (owner, 2026-11-15):** no new buy of any coin while BTC's last
+closed hourly close is at or below its 1200-hour (50-day) average. It only
+blocks buys; exits already on Binance are never touched. Evidence and its
+limits: `review/backtest-2026-11-15/` (6-year test: 50 USDT -> about 121 with the
+check, about 54 without; not proof).
+
 **This rule is not shown to make money.** Expect losing streaks. Only use
 money you can afford to lose. Start: about $50.
 
@@ -118,7 +124,7 @@ and any unknown command):
 
     sudo -u trader bash -c 'set -a; . /etc/live-trader/env; set +a; python3 /opt/live-trader/trader.py status'
 
-- `status` — which state file it read, every coin (held, price, buy signal, recorded trade), USDT, account value,
+- `status` — which state file it read, the BTC check (`btc_gate`), every coin (held, price, buy signal, recorded trade), USDT, account value,
   pending orders, a stop reason if any, and the open orders of ALL symbols.
   Changes nothing.
 - `resume` — allow new trades again after a stop.

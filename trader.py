@@ -3,7 +3,8 @@ owner's rule, 2026-11-03, several coins since the multi-coin change).
 
 Rule: once per hour, the first coin in COINS order with no open trade whose
 last closed hourly close is above its 168-hour simple average is market-bought
-with 20% of free USDT (at most one buy per hour, at most MAX_OPEN_TRADES open,
+with 20% of free USDT, but only while BTC's last closed hourly close is above
+its 1200-hour (50-day) average (owner, 2026-11-15) (at most one buy per hour, at most MAX_OPEN_TRADES open,
 coins held at most 50% of the account), then one OCO sell is placed on
 Binance at once: take profit +10% (LIMIT_MAKER) and stop -5% (STOP_LOSS, a
 market stop). The exits live on the exchange, so the position stays protected
@@ -72,6 +73,7 @@ FRACTION = Decimal("0.20")  # of free USDT per trade
 TAKE_PROFIT = Decimal("1.10")
 STOP = Decimal("0.95")
 SMA_HOURS = 168
+GATE_HOURS = 1200  # BTC regime gate, owner decision 2026-11-15 (review/backtest-2026-11-15, rule A3)
 HOUR_MS = 3_600_000
 MAX_EXPOSURE = Decimal("0.50")  # coins held plus a new buy, of the whole account (S0 Q9a)
 ENTRY_DEADLINE_S = 600  # a step slower than this buys nothing: the signal may be stale (plan 2.7)
@@ -305,9 +307,11 @@ class Binance:
             # type only: Python's header check puts a malformed key in its text (AS-2)
             raise Ambiguous(f"{method} {path}: {type(e).__name__}") from e
 
-    def klines(self, symbol: str, limit: int) -> list[list[Any]]:
-        return self._call("GET", "/api/v3/klines",
-                          {"symbol": symbol, "interval": "1h", "limit": limit}, False)  # fmt: skip
+    def klines(self, symbol: str, limit: int, end_ms: int | None = None) -> list[list[Any]]:
+        q: dict[str, Any] = {"symbol": symbol, "interval": "1h", "limit": limit}
+        if end_ms is not None:
+            q["endTime"] = end_ms
+        return self._call("GET", "/api/v3/klines", q, False)
 
     def filters(self, symbol: str) -> dict[str, dict[str, Any]]:
         y = self._call("GET", "/api/v3/exchangeInfo", {"symbol": symbol}, False)["symbols"][0]
@@ -385,18 +389,28 @@ def ceil_to(value: Decimal, step: str) -> Decimal:
     return (value / s).to_integral_value(ROUND_UP) * s
 
 
-def signal(klines: list[list[Any]], now_ms: int) -> tuple[bool, Decimal, Decimal]:
+def signal(klines: list[list[Any]], now_ms: int, n: int = SMA_HOURS) -> tuple[bool, Decimal, Decimal]:
     """Closed hourly candles only (close time < now). True iff the last close is
-    above the mean of the last 168 closes."""
+    above the mean of the last n closes."""
     closed = [k for k in klines if int(k[6]) < now_ms]
-    if len(closed) < SMA_HOURS:
-        raise TraderError(f"only {len(closed)} closed candles, need {SMA_HOURS}")
+    if len(closed) < n:
+        raise TraderError(f"only {len(closed)} closed candles, need {n}")
     age = now_ms - int(closed[-1][6])
     if age >= HOUR_MS:  # LT10-F-9: halted or stale data; never buy on an old close
         raise TraderError(f"newest closed candle is {age // 60000} min old")
-    closes = [Decimal(k[4]) for k in closed[-SMA_HOURS:]]
-    sma = sum(closes, Decimal(0)) / SMA_HOURS
+    closes = [Decimal(k[4]) for k in closed[-n:]]
+    sma = sum(closes, Decimal(0)) / n
     return closes[-1] > sma, closes[-1], sma
+
+
+def btc_gate(ex: Binance, now_ms: int) -> tuple[bool, Decimal, Decimal]:
+    """BTC's last closed hourly close vs its GATE_HOURS mean. Binance sends at most
+    1000 candles per request, so two requests: the newest 1000 and the 1000 before."""
+    new = ex.klines(BTC.symbol, 1000)
+    if not new:
+        raise TraderError("BTC gate: no candles")
+    old = ex.klines(BTC.symbol, 1000, end_ms=int(new[0][0]) - 1)
+    return signal(old + new, now_ms, GATE_HOURS)
 
 
 @dataclass(frozen=True)
@@ -733,6 +747,9 @@ class Bot:
         spend = floor_to(bal.get(f"{QUOTE}_free", Decimal(0)) * FRACTION, "0.01")
         if equity - usdt + spend > equity * MAX_EXPOSURE:  # a second, independent limit (plan 1)
             return f"{head}; coins {equity - usdt:.2f} + {spend} USDT would exceed 50% of {equity:.2f}"
+        go, close, sma = btc_gate(self.ex, int(time.time() * 1000))  # an error here is reported, never silent
+        if not go:
+            return f"{head}; BTC close {close} <= SMA{GATE_HOURS} {num(sma.quantize(close))}, no new trade; equity {equity:.2f}"
         many = len(self.cfg.coins) > 1
         notes: list[str] = []
         errors: list[str] = []
@@ -1106,6 +1123,11 @@ def status(ex: Binance, mode: str, cfg: Config, home: Path) -> dict[str, Any]:
     except Exception as e:  # MC5-F-4: any broken content, also valid JSON of the wrong shape
         state_error = f"{type(e).__name__}: {e}"
     every, prices, bal = ex.open_orders(), ex.prices(), ex.balances()
+    try:
+        go, close, sma = btc_gate(ex, int(time.time() * 1000))
+        gate: dict[str, Any] = {"open": go, "close": plain(close), f"sma{GATE_HOURS}": plain(sma.quantize(close))}
+    except TraderError as e:
+        gate = {"open": None, "error": str(e)}
     value = bal.get(QUOTE, Decimal(0))
     coins: dict[str, Any] = {}
     for sym, may_buy in managed(cfg.coins, st, every).items():
@@ -1123,7 +1145,7 @@ def status(ex: Binance, mode: str, cfg: Config, home: Path) -> dict[str, Any]:
         coins[m.base] = row
     return {"mode": mode, "state_file": str(path), "state_found": path.exists(), "state_error": state_error,
             "usdt": plain(bal.get(QUOTE, 0)), "account_value_usdt": f"{value:.2f}",
-            "max_open_trades": cfg.max_open, "coins": coins, "pending": st.get("pending", []),
+            "max_open_trades": cfg.max_open, "btc_gate": gate, "coins": coins, "pending": st.get("pending", []),
             "block": st.get("block"), "open_orders_all_symbols": every}  # fmt: skip
 
 

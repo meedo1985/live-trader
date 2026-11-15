@@ -152,6 +152,8 @@ class Fake:
 @pytest.fixture(autouse=True)
 def _no_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(t, "RECHECK_S", 0)
+    # the BTC gate is open unless a test says otherwise (its own tests are below)
+    monkeypatch.setattr(t, "btc_gate", lambda ex, now: (True, Decimal(2), Decimal(1)))
 
 
 def bot(tmp_path: Path, ex: Fake, start: str = "50") -> t.Bot:
@@ -2094,3 +2096,85 @@ def test_status_survives_an_unreadable_state_file(tmp_path: Path, monkeypatch: p
     (tmp_path / "state" / "state.json").mkdir(parents=True)  # a folder where the file should be: OSError
     out = _status(Fake(), tmp_path, monkeypatch, capsys)
     assert out["state_error"].startswith(("IsADirectoryError", "PermissionError"))
+
+
+# --- BTC regime gate (owner decision 2026-11-15) -------------------------------
+
+
+REAL_GATE = t.btc_gate
+
+
+class GateEx:
+    """Serves 2,000 BTC hourly candles the way Binance pages them (max 1000, endTime)."""
+
+    def __init__(self, closes: list[float], now_ms: int) -> None:
+        n = len(closes)  # the last candle is still open, the one before it closed just now
+        self.k = [[(i - n + 1) * HOUR + now_ms, 0, 0, 0, str(c), 0, (i - n + 2) * HOUR + now_ms - 1]
+                  for i, c in enumerate(closes)]  # fmt: skip
+        self.asked: list[tuple[str, int, int | None]] = []
+
+    def klines(self, symbol: str, limit: int, end_ms: int | None = None) -> list[list[Any]]:
+        self.asked.append((symbol, limit, end_ms))
+        rows = [k for k in self.k if end_ms is None or k[0] <= end_ms]
+        return rows[-limit:]
+
+
+def test_btc_gate_uses_two_pages_and_the_1200_hour_mean() -> None:
+    now = 10**13
+    ex = GateEx([1.0] * 800 + [100.0] * 1199 + [130.0, 10**9], now)  # the open candle is ignored
+    go, close, sma = REAL_GATE(ex, now)  # type: ignore[arg-type]
+    assert [a[0] for a in ex.asked] == ["BTCUSDT", "BTCUSDT"]
+    assert ex.asked[1][2] == ex.k[-1000][0] - 1  # second page ends just before the first
+    assert (go, close) == (True, Decimal("130.0")) and sma == Decimal(100 * 1199 + 130) / 1200
+    ex = GateEx([200.0] * 1000 + [100.0] * 1001, now)
+    assert REAL_GATE(ex, now)[0] is False  # below its average: closed
+
+
+def test_btc_gate_refuses_short_or_stale_history() -> None:
+    now = 10**13
+    with pytest.raises(t.TraderError, match="need 1200"):
+        REAL_GATE(GateEx([1.0] * 1100, now), now)  # type: ignore[arg-type]
+    with pytest.raises(t.TraderError, match="min old"):
+        REAL_GATE(GateEx([1.0] * 2001, now - 3 * HOUR), now)  # type: ignore[arg-type]
+
+
+def test_closed_btc_gate_buys_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ex = Fake()  # ETH-style signal present, but BTC is below its 50-day average
+    monkeypatch.setattr(t, "btc_gate", lambda e, now: (False, Decimal("64000"), Decimal("71234.5678")))
+    out = bot(tmp_path, ex).step()
+    assert out == "flat; BTC close 64000 <= SMA1200 71235, no new trade; equity 50.00"
+    assert ex.calls == []
+
+
+def test_closed_btc_gate_still_protects_a_held_coin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ex = Fake(btc="0.0001")  # held without exits: protection runs before any gate
+    monkeypatch.setattr(t, "btc_gate", lambda e, now: (False, Decimal(1), Decimal(2)))
+    bot(tmp_path, ex).step()
+    assert kinds(ex) == ["oco"]
+
+
+def test_btc_gate_error_is_never_silent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(e: Any, now: int) -> Any:
+        raise t.TraderError("BTC gate: no candles")
+    ex = Fake()
+    monkeypatch.setattr(t, "btc_gate", broken)
+    with pytest.raises(t.TraderError, match="BTC gate"):
+        bot(tmp_path, ex).step()
+    assert ex.calls == []
+
+
+def test_status_shows_the_btc_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                   capsys: pytest.CaptureFixture[str]) -> None:  # fmt: skip
+    ex = Fake()
+    monkeypatch.setattr(t, "btc_gate", lambda e, now: (False, Decimal("64000.5"), Decimal("71234.5678")))
+    monkeypatch.setattr(t, "Binance", lambda *a: ex)
+    monkeypatch.setattr(t.sys, "argv", ["trader.py", "status"])
+    env = {"BINANCE_API_KEY": "k", "BINANCE_API_SECRET": "s", "START_EQUITY": "50", "TRADER_HOME": str(tmp_path)}
+    assert t._run(env, "testnet", print) == 0
+    gate = json.loads(capsys.readouterr().out)["btc_gate"]
+    assert gate == {"open": False, "close": "64000.5", "sma1200": "71234.6"}
+    def broken(e: Any, now: int) -> Any:
+        raise t.TraderError("BTC gate: no candles")
+    monkeypatch.setattr(t, "btc_gate", broken)
+    assert t._run(env, "testnet", print) == 0  # status still prints balances and orders
+    assert json.loads(capsys.readouterr().out)["btc_gate"] == {"open": None, "error": "BTC gate: no candles"}
