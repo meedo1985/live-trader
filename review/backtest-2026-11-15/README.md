@@ -36,3 +36,11 @@ rule lost about -37% (year 1) and -40% (year 2) per fully-invested slot.
 
 Reproduce: `python -I fetch.py data && python -I sim.py data`
 (a fresh fetch ends at the current hour, so numbers move unless the window is pinned).
+
+## After review (Fable BT1, see `ADJUDICATION_BT1.md`)
+
+- In account terms (real sizing 20% of free USDT, cap 3, 50% exposure, halt): 50 USDT ends about
+  42.9 (year 1) and 39.7 (year 2). The table's -37/-40% is one slot fully invested.
+- The current rule loses even with zero fees (win rate 25-32%, needs ~35%). This test supports
+  "do not make it faster"; it does not show the current rule is good.
+- Nothing tested beat staying in cash.
