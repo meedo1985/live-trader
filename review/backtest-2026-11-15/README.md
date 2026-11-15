@@ -44,3 +44,22 @@ Reproduce: `python -I fetch.py data && python -I sim.py data`
 - The current rule loses even with zero fees (win rate 25-32%, needs ~35%). This test supports
   "do not make it faster"; it does not show the current rule is good.
 - Nothing tested beat staying in cash.
+
+## Long test, 6 years (`long_test.py`, `LONG_RESULTS.txt`)
+
+Pre-declared before running: only B0 (current rule) and A3 (current rule, buy only while BTC
+close > BTC 1200-hour average). Account model reused from Fable's `fable_alt.py`. Data: public
+1h klines 2020-08-12 .. 2026-11-15 06:00Z, 54,851 common bars, 10 exchange gaps dropped. SHA-256:
+BTC 378009a5b3f8767d4dbb5f725cfb66d29ca0cf581ba7edbf005d830bad079bd4,
+ETH 59b850c00d16c182e0b39e1aac147582428fd5fc154eac3e2bd4ebe8d14aea12,
+SOL 52a5a929f427178d30f63cbec5d171eb19494603ed0bcf219d8bd18ac2921b33,
+XRP 4b5abcef5dfd908446056692555487faf041443404f98efc94cfa5943444c655.
+
+50 USDT, one continuous 6-year account, halt off: B0 ends 54.2, A3 ends 121.3 (low 49.4).
+With the halt on, B0 halts in 2022 (40.9); A3 never halts. Year by year (fresh 50 each year)
+A3 is better in 3 years, slightly worse in 2, equal in 1. Buy-and-hold made far more but with
+66-94% falls in 2022.
+
+Caution: the 1200h gate was chosen by Fable from the 2024-2026 years, so only 2020-2024 is
+fresh evidence for it; there A3 was better in 1 year (the 2021 bull), about equal or slightly
+worse in 3. Most of A3's lead comes from losing less in falling years. Evidence, not proof.
