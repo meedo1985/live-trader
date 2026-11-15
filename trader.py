@@ -405,12 +405,17 @@ def signal(klines: list[list[Any]], now_ms: int, n: int = SMA_HOURS) -> tuple[bo
 
 def btc_gate(ex: Binance, now_ms: int) -> tuple[bool, Decimal, Decimal]:
     """BTC's last closed hourly close vs its GATE_HOURS mean. Binance sends at most
-    1000 candles per request, so two requests: the newest 1000 and the 1000 before."""
+    1000 candles per request, so two requests: the newest 1000 and the 1000 before
+    (endTime is inclusive on open time: no overlap, no missing hour; BG1 measured).
+    Callers pass PUBLIC: testnet keeps too little history for 1200 hours (BG1-F-1)."""
     new = ex.klines(BTC.symbol, 1000)
     if not new:
         raise TraderError("BTC gate: no candles")
     old = ex.klines(BTC.symbol, 1000, end_ms=int(new[0][0]) - 1)
     return signal(old + new, now_ms, GATE_HOURS)
+
+
+PUBLIC = Binance(URLS["live"], "", "")  # unsigned market data only, in every mode; never sees a key
 
 
 @dataclass(frozen=True)
@@ -747,9 +752,7 @@ class Bot:
         spend = floor_to(bal.get(f"{QUOTE}_free", Decimal(0)) * FRACTION, "0.01")
         if equity - usdt + spend > equity * MAX_EXPOSURE:  # a second, independent limit (plan 1)
             return f"{head}; coins {equity - usdt:.2f} + {spend} USDT would exceed 50% of {equity:.2f}"
-        go, close, sma = btc_gate(self.ex, int(time.time() * 1000))  # an error here is reported, never silent
-        if not go:
-            return f"{head}; BTC close {close} <= SMA{GATE_HOURS} {num(sma.quantize(close))}, no new trade; equity {equity:.2f}"
+        gate: tuple[bool, Decimal, Decimal] | None = None
         many = len(self.cfg.coins) > 1
         notes: list[str] = []
         errors: list[str] = []
@@ -782,6 +785,11 @@ class Bot:
                 continue
             if errors:
                 self.alert(f"Trader skipped: {'; '.join(errors)}")
+            if gate is None:  # read only when a coin would be bought (BG1-F-2); an error is raised, never silent
+                gate = btc_gate(PUBLIC, int(time.time() * 1000))
+            if not gate[0]:
+                return (f"{head}; BTC close {gate[1]} <= SMA{GATE_HOURS} {num(gate[2].quantize(gate[1]))}, "
+                        f"no new trade; equity {equity:.2f}")  # fmt: skip
             took = time.monotonic() - t0
             if took > ENTRY_DEADLINE_S:  # the signal and prices are too old to act on
                 return f"{head}; step took {took:.0f}s, no new trade"
@@ -1124,10 +1132,10 @@ def status(ex: Binance, mode: str, cfg: Config, home: Path) -> dict[str, Any]:
         state_error = f"{type(e).__name__}: {e}"
     every, prices, bal = ex.open_orders(), ex.prices(), ex.balances()
     try:
-        go, close, sma = btc_gate(ex, int(time.time() * 1000))
+        go, close, sma = btc_gate(PUBLIC, int(time.time() * 1000))
         gate: dict[str, Any] = {"open": go, "close": plain(close), f"sma{GATE_HOURS}": plain(sma.quantize(close))}
-    except TraderError as e:
-        gate = {"open": None, "error": str(e)}
+    except Exception as e:  # BG1-F-5: status must survive anything
+        gate = {"open": None, "error": f"{type(e).__name__}: {e}"}
     value = bal.get(QUOTE, Decimal(0))
     coins: dict[str, Any] = {}
     for sym, may_buy in managed(cfg.coins, st, every).items():

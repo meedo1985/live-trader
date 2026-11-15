@@ -2174,7 +2174,42 @@ def test_status_shows_the_btc_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     gate = json.loads(capsys.readouterr().out)["btc_gate"]
     assert gate == {"open": False, "close": "64000.5", "sma1200": "71234.6"}
     def broken(e: Any, now: int) -> Any:
-        raise t.TraderError("BTC gate: no candles")
+        raise ValueError("bad reply")  # BG1-F-5: any error
     monkeypatch.setattr(t, "btc_gate", broken)
     assert t._run(env, "testnet", print) == 0  # status still prints balances and orders
-    assert json.loads(capsys.readouterr().out)["btc_gate"] == {"open": None, "error": "BTC gate: no candles"}
+    assert json.loads(capsys.readouterr().out)["btc_gate"] == {"open": None, "error": "ValueError: bad reply"}
+
+
+def test_btc_gate_equal_to_average_is_closed() -> None:  # BG1-F-4: strictly above only
+    now = 10**13
+    assert REAL_GATE(GateEx([100.0] * 2001, now), now)[0] is False  # type: ignore[arg-type]
+
+
+def test_btc_gate_read_failure_does_not_fail_a_step_without_a_buy(tmp_path: Path,
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    """BG1-F-2: no coin signals, so the gate is never read."""
+    def broken(e: Any, now: int) -> Any:
+        raise t.TraderError("BTC gate: no candles")
+    ex = Fake()
+    ex.closes = [100000.0] * 168 + [90000.0, 90000.0]
+    monkeypatch.setattr(t, "btc_gate", broken)
+    assert bot(tmp_path, ex).step().startswith("flat; close")
+
+
+def test_real_btc_gate_through_the_bot_reads_live_public_data(tmp_path: Path,
+                                                              monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    """BG1-F-1, BG1-F-3: the real gate, fed from PUBLIC (not the trading account)."""
+    now = int(time.time() * 1000)
+    monkeypatch.setattr(t, "btc_gate", REAL_GATE)
+    assert t.PUBLIC.base == t.URLS["live"] and t.PUBLIC.key == ""
+    pub = GateEx([100.0] * 1000 + [200.0] * 1000 + [50.0, 50.0], now)  # below its average: closed
+    monkeypatch.setattr(t, "PUBLIC", pub)
+    ex = Fake()
+    own: list[int] = []  # klines asked of the trading account: the coin's own SMA168 only
+    real = ex.klines
+    monkeypatch.setattr(ex, "klines", lambda sym, n: own.append(n) or real(sym, n))
+    out = bot(tmp_path, ex).step()
+    assert out.startswith("flat; BTC close 50.0 <= SMA1200") and ex.calls == []
+    assert len(pub.asked) == 2 and own == [t.SMA_HOURS + 2]  # gate pages came from PUBLIC
+    pub.k = GateEx([100.0] * 2000 + [150.0, 150.0], now).k  # above: open, the buy goes ahead
+    assert bot(tmp_path, ex).step() == "protected" and kinds(ex) == ["buy", "oco"]

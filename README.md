@@ -14,7 +14,9 @@ trades open (code ceiling 3).
 closed hourly close is at or below its 1200-hour (50-day) average. It only
 blocks buys; exits already on Binance are never touched. Evidence and its
 limits: `review/backtest-2026-11-15/` (6-year test: 50 USDT -> about 121 with the
-check, about 54 without; not proof).
+check, about 54 without (40.9 when the 80% halt stops it); not proof). The BTC
+prices for the check come from Binance's public live market data in every mode
+(unsigned, no key): testnet keeps too little history (BG1-F-1).
 
 **This rule is not shown to make money.** Expect losing streaks. Only use
 money you can afford to lose. Start: about $50.
