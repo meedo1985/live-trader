@@ -1,5 +1,5 @@
 [Unit]
-Description=Run the small BTCUSDT trader two minutes after every hour
+Description=Run the small spot trader two minutes after every hour
 
 [Timer]
 OnCalendar=*-*-* *:02:00

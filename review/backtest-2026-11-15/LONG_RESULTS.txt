@@ -1,0 +1,17 @@
+54851 common hourly bars 2020-08-12 .. 2026-11-15 06:00Z, 10 gaps
+2020-11..2021-11 | B0 current:   68.8 (719t, win 37%, low 46.9) | A3 + BTC>SMA1200h:   88.6 (553t, win 40%, low 49.4) | buy&hold BTC +282%  ETH +853%  SOL +10633%  XRP +316%
+2021-11..2022-11 | B0 current:   40.5 (58t, win 21%, low 39.7, HALT) | A3 + BTC>SMA1200h:   40.2 (72t, win 22%, low 40.2) | buy&hold BTC -72%  ETH -71%  SOL -94%  XRP -66%
+2022-11..2023-11 | B0 current:   75.0 (183t, win 45%, low 48.0) | A3 + BTC>SMA1200h:   71.0 (152t, win 45%, low 48.2) | buy&hold BTC +123%  ETH +65%  SOL +372%  XRP +68%
+2023-11..2024-11 | B0 current:   58.2 (194t, win 39%, low 46.0) | A3 + BTC>SMA1200h:   56.1 (159t, win 39%, low 46.0) | buy&hold BTC +136%  ETH +49%  SOL +220%  XRP +23%
+2024-11..2025-11 | B0 current:   47.6 (218t, win 34%, low 46.5) | A3 + BTC>SMA1200h:   55.6 (155t, win 39%, low 48.6) | buy&hold BTC +10%  ETH +4%  SOL -32%  XRP +190%
+2025-11..2026-11 | B0 current:   39.7 (68t, win 19%, low 39.7, HALT) | A3 + BTC>SMA1200h:   48.2 (67t, win 33%, low 44.4) | buy&hold BTC -33%  ETH -44%  SOL -51%  XRP -58%
+2020-11..2026-11 | B0 current:   40.9 (949t, win 34%, low 39.9, HALT) | A3 + BTC>SMA1200h:  121.3 (1172t, win 39%, low 49.4) | buy&hold BTC +304%  ETH +294%  SOL +3220%  XRP +255%
+
+# Same, halt rule switched off (sed on the halt line), for a fair continuous comparison:
+2020-11..2021-11 | B0 current:   68.8 (719t, win 37%, low 46.9) | A3 + BTC>SMA1200h:   88.6 (553t, win 40%, low 49.4) | buy&hold BTC +282%  ETH +853%  SOL +10633%  XRP +316%
+2021-11..2022-11 | B0 current:   35.6 (158t, win 27%, low 32.3) | A3 + BTC>SMA1200h:   40.2 (72t, win 22%, low 40.2) | buy&hold BTC -72%  ETH -71%  SOL -94%  XRP -66%
+2022-11..2023-11 | B0 current:   75.0 (183t, win 45%, low 48.0) | A3 + BTC>SMA1200h:   71.0 (152t, win 45%, low 48.2) | buy&hold BTC +123%  ETH +65%  SOL +372%  XRP +68%
+2023-11..2024-11 | B0 current:   58.2 (194t, win 39%, low 46.0) | A3 + BTC>SMA1200h:   56.1 (159t, win 39%, low 46.0) | buy&hold BTC +136%  ETH +49%  SOL +220%  XRP +23%
+2024-11..2025-11 | B0 current:   47.6 (218t, win 34%, low 46.5) | A3 + BTC>SMA1200h:   55.6 (155t, win 39%, low 48.6) | buy&hold BTC +10%  ETH +4%  SOL -32%  XRP +190%
+2025-11..2026-11 | B0 current:   40.3 (109t, win 26%, low 38.6) | A3 + BTC>SMA1200h:   48.2 (67t, win 33%, low 44.4) | buy&hold BTC -33%  ETH -44%  SOL -51%  XRP -58%
+2020-11..2026-11 | B0 current:   54.2 (1646t, win 35%, low 39.7) | A3 + BTC>SMA1200h:  121.3 (1172t, win 39%, low 49.4) | buy&hold BTC +304%  ETH +294%  SOL +3220%  XRP +255%
